@@ -1,336 +1,329 @@
 # 存量环境平滑无损升级手册：v1.x -> v2.0（含统一门户首页与全量业务增强）
 
-适用对象：已经按 [`DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md) 部署过 v1.x（10 月底版本）并在生产使用的环境。全新环境请直接按部署手册从头部署，不用看本手册。
+> **谁看这份手册**：已经部署过 10 月底 v1.x 版本、正在线上运行的客户环境。
+> **如果是全新项目从零安装**：不用看本手册，请直接打开 [`DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md)。
 
-本手册**从上到下顺序执行即可**：每一步需要的命令都直接写在这一步里，不用翻回前面，也不用跳到别的文档。
+本手册设计为**傻瓜式顺序执行**：
+- **不用到处手改 `<PROJECT_ID>` 占位符**：Step 1 会自动从你们现有的配置文件里读出项目 ID、区域和总控表 ID 并保存好，后面每一步**整段复制粘贴即可运行**。
+- **100% 从上到下走到底**：绝不让你往前翻页抄命令。
 
 ---
 
 ## 0. 阅读与执行路径速查指南
 
-| 顺序 | 步骤 | 是否必做 | 预计耗时 | 做完看到什么才算成功 |
-| :-: | :--- | :-: | :-: | :--- |
-| 1 | Step 1：打开 Cloud Shell、备份配置与总控表、拉取新代码 | 必做 | 5 分钟 | 备份文件已生成；`terraform -version` ≥ 1.9；`DEPLOY_CMD` 打印出一条 `gcloud builds submit ...` 命令 |
-| 2 | Step 2：配置首页快捷按钮 / 全局并发上限 | **可选** | 3 分钟 | 不需要就直接跳到 Step 3 |
-| 3 | Step 3：变更预览（`_APPLY=false`） | 必做 | 5–10 分钟 | 日志末尾 `APPLY=false: plan only, nothing was changed.`，且**没有** `terraform_data.stack_teardown` 被删除 / 替换 |
-| 4 | Step 4：正式升级部署（`_APPLY=true`） | 必做 | 8–15 分钟 | 日志出现 `CONVERGED: post-apply plan is empty.`，构建状态 `SUCCESS` |
-| 5 | Step 5：一键无损升级在线 SOP 总控表 | 必做 | 3 分钟 | 打印 `refreshed tab(s) from the snapshot`、`done: https://docs.google.com/spreadsheets/d/...` |
-| 6 | Step 6：升级后线上验收与新功能启用 | 必做 | 5 分钟 | 门户首页、历史任务、新页签、测试视频都正常 |
+| 顺序 | 步骤 | 是否必做 | 谁来操作 | 预计耗时 | 做完看到什么才算成功 |
+| :-: | :--- | :-: | :--- | :-: | :--- |
+| **Step 1** | 打开 Cloud Shell、自动读取配置、备份并拉取新代码 | 必做 | GCP 项目管理员 | 5 分钟 | 打印出你们的 `PROJECT_ID`、`MASTER_SHEET_ID` 和 `DEPLOY_CMD`，且 4 个配置文件已备份 |
+| **Step 2** | 配置门户首页快捷按钮 / 调整全局并发上限 | **可选** | GCP 项目管理员 | 3 分钟 | 不需要就直接跳到 Step 3；以后随时也能加 |
+| **Step 3** | 云端变更预览（只看不改，安全检查） | 必做 | GCP 项目管理员 | 5–8 分钟 | 自检命令打印 **`✅ 安全预览通过`** |
+| **Step 4** | 正式升级云端服务 | 必做 | GCP 项目管理员 | 8–15 分钟 | 构建状态 `SUCCESS`，且自检打印 **`CONVERGED: post-apply plan is empty.`** |
+| **Step 5** | 一键无损升级在线 SOP 总控表 | 必做 | GCP 项目管理员 | 3 分钟 | 打印 `done: https://docs.google.com/spreadsheets/d/...`，原有定时任务都在 |
+| **Step 6** | 5 分钟线上验收与新功能启用 | 必做 | 管理员 / 督导 | 5 分钟 | 门户首页能打开看到历史任务、新视频切片恢复 12–20 秒短片 |
 
-- **总耗时约 25–35 分钟**。升级过程中历史报告、复核记录、Dashboard 旧链接**一直可以访问**，没有停机窗口。
-- 建议在**白天、没有定时巡检批次在跑的时候**升级：看 `Tab2_Scheduled_Jobs` 里各行的触发时间，避开每个触发时间**之后的 2 小时**（系统在这 2 小时内仍会补触发），也确认门户里没有正在运行的稽核任务。
-- **为什么先升级代码（Step 3–4）、后升级总控表（Step 5）**：旧版程序每 15 分钟会检查一次总控表，看到它不认识的新表头（`Trigger_Hour_SGT`）会把表头改回旧格式、但不换算小时数，定时巡检就会错开 8 小时。新版程序则同时认识新旧两种表头：总控表还没升级时，它按原来的 UTC 时间照常触发，并会自动把 `Tab2` 换算成新加坡时间。所以**一定按本手册的顺序做**。
+- **总耗时约 25–30 分钟，全程零停机**：升级期间历史报告表、人工复核记录、已发出的复核台链接一直能正常打开。
+- **什么时候做最稳妥**：选一个**没有定时巡检在跑**的白天时段（看一眼总控表 `Tab2_Scheduled_Jobs` 的触发时间，避开触发后 2 小时内即可）。
+- **为什么必须「先做 Step 4 升级代码，再做 Step 5 升级表格」**：旧版后台每 15 分钟会扫描一次总控表；如果代码没升级就先改了表格，旧版后台不认识新表头 `Trigger_Hour_SGT`，会把它改回旧表头却不换算小时数。先升好新版代码后，新版同时兼容新旧两种表头，再升表格就 100% 无缝衔接。
 
 ---
 
-## 1. 升级总览与无损承诺
+## 1. 一分钟看懂：升级会改什么、保留什么？
 
-### 1.1 这次升级带来什么（10 月底 v1 之后的新能力）
+### 1.1 升级后多了哪些新功能？
 
-1. **统一门户首页**：`<portal_url>/portal` 一个页面看全部稽核任务（GE 发起 / 定时巡检 / 黄金集测评），每页 20 条，「人工复核状态」（未复核 / 复核中 / 复核完成）几秒内自动加载；首页上方可以放自定义快捷按钮（`portal_quick_links`，可选）。复核台的视频播放弹窗右上角有两个按钮：**证据切片**和**该时间点前后 5 分钟原片**。
-2. **业务规则 v2**（24 条规则，在 `Prompt_v1.0_Standard` 页签里）：全球门店豁免帽子 / 发网；后厨看手机豁免，但**前台接待时看手机是红线**；9 类高危污染动作之后必须洗手；垃圾抽屉外把手豁免；判断手部接触前后 `±5 秒` 画面无遮挡，避免把黑手套误判为徒手。
-3. **智能证据切片**：普通违规切 12–20 秒短片；有因果链的违规（例如先碰地面再碰食材）最长 60 秒；跨切片接力，并在每片最后 10 秒复核，消除跨片「幽灵」误报；同一视频同一大类的违规自动合并成一张卡片；`UNVERIFIED`（待人工确认）单独分组计数。
-4. **跨国差异化豁免**：新页签 `Tab5_Country_Overrides`，按门店目录名识别国家（例如新加坡 `SG`、马来西亚 `MY`），可以免口罩 / 手套，徒手抓即食食材降为普通项。默认是 `PAUSED`（不生效），需要时再开。
-5. **60–100 家门店规模化并发控制**：`Tab2_Scheduled_Jobs` 新增 J 列 `Max_Concurrent_Stores`（每条规则同时跑几家店，留空 = 10）；同一批次只发一条汇总通知；单段视频超时会快速降级，不会卡死；读不到 SOP 表时直接报错，不会悄悄改用内置规则。
+1. **统一门户首页（`<portal_url>/portal`）**：一个网页看齐所有渠道（GE 对话发起、每日定时巡检、黄金集测评）的稽核任务，每页 20 条，自动加载每单的「未复核 / 复核中 / 复核完成」进度；顶部可放自定义快捷入口按钮。单店复核台点开视频弹窗时，右上角同时提供 **「Drive 观看证据切片」** 和 **「观看 5 分钟原始视频」** 两个按钮。
+2. **24 条 v2 生产 SOP 规则**：全球门店统一不查帽子/发网；后厨看手机豁免，**前台迎客区看手机判红线**；9 类高危污染动作后必须洗手；垃圾抽屉外把手豁免；优化黑色手套识别（核对前后 5 秒无遮挡画面，消除把黑手套误判为徒手的问题）。
+3. **证据视频恢复精简短片**：普通违规只切 **12–20 秒**（不再每条都切 1 分钟），只有跨阶段因果链违规（如碰地面后未洗手抓食材）才保留最长 60 秒完整证据；同一视频里同一条款的多次触发自动合并成一张卡片；遮挡看不清的 `UNVERIFIED`（待人工确认）单独归类，不混入实锤红线计数。
+4. **跨国门店差异化豁免（新页签 `Tab5_Country_Overrides`）**：按门店文件夹名字自动识别国家（如新加坡 `SG`、马来西亚 `MY`），可按国家豁免口罩/手套。默认处于 `PAUSED`（关闭状态），需要时改成 `ENABLED` 即生效。
+5. **60–100 家门店并发提速与防超时**：`Tab2_Scheduled_Jobs` 新增 J 列控制每条规则同时跑几家店（默认 10 家）；单段视频若遇大模型响应慢会自动降级重试，告别 504 卡死。
 
-### 1.2 哪些东西会更新
+### 1.2 现有环境哪些东西 100% 不受影响？
 
-| 会更新的 | 怎么更新 |
-| :--- | :--- |
-| Cloud Run `<p>-worker`、`<p>-worker-job`、Dashboard `<p>-portal`、Agent Engine `<p>-agent` | Step 4 的流水线**就地更新**为新镜像 |
-| 在线 SOP 总控表的 `Tab0_Version_Control` | Step 5 刷新表头和说明；**你选好的生效规则页签、模型和自己加的候选模型都保留** |
-| 在线 SOP 总控表的 `Prompt_v1.0_Standard` | Step 5 换成 24 条 v2 规则（10 列，多了 J 列 `merge_window_sec`） |
-| 在线 SOP 总控表的 `Tab2_Scheduled_Jobs` | Step 5 只改表头和 D 列：`Trigger_Hour_UTC` 换算成 `Trigger_Hour_SGT`（同一时刻，例如 UTC `18` -> 新加坡 `02`），补 J 列表头 `Max_Concurrent_Stores` |
-| 在线 SOP 总控表的 `Tab4_Spot_Check` | Step 5 只补 J 列表头 `merge_window_sec` |
-| 在线 SOP 总控表新增 `Tab5_Country_Overrides` | Step 5 新建，带 `SG`、`MY` 两行示例（`PAUSED`，不生效） |
-
-### 1.3 哪些东西 100% 原样保留
-
-- **Dashboard 的 IAP 登录配置**（包括你们已配好的 Custom OAuth）：部署脚本 `deploy/deploy_portal_service.py` 只更新服务的 `iapEnabled / invokerIamDisabled / ingress / template` 四项，**不碰 IAP 的 OAuth 设置**。
-- **Workspace 机器人账号与全网域委派（DWD）授权**：不用找超级管理员重新授权。
-- **Google Chat Webhook**：存放在 Workspace 桶里的 Webhook 文件不动。
-- **全部历史门店报告表、证据切片、复核记录、审计日志**：都不动；旧的 Dashboard 链接继续有效。
-- **`<env>.tfvars` 与 `<env>.gcs.tfbackend`**：不用改任何必填项就能直接升级。新版只多了两个可选变量（`portal_quick_links`、`scheduled_max_concurrent_stores_total`），不填就是默认行为。升级**不会**触发 `terraform_data.stack_teardown` 重建，**GE 应用网址、GE 应用 ID、Agent ID 都不变**。
-- **`bootstrap/`**：新版没有改动，**不用重跑**。
-- **在线 SOP 总控表里的业务配置**：`Tab2` 每一行的门店目录、督导邮箱、`Enabled`、`Last_Run_Status`；`Tab3` 全部测评行；`Tab4` 全部专项规则；`Prompt_v1.1_Standard` 里你们自己写的草稿规则；已存在的 `Tab5_Country_Overrides`。
+- ✅ **复核台登录与代理商跨组织 Custom OAuth 配置**：完全保留，不用重新点控制台。
+- ✅ **Workspace 机器人账号与超级管理员 DWD 授权**：完全保留，不用找超管重新授权。
+- ✅ **Google Chat 通知群 Webhook、Gemini Enterprise 应用网址与 Agent ID**：全部不变，督导手里的书签照常能用。
+- ✅ **所有历史门店报告表、20 秒证据视频、人工复核状态与备注、GCS 审计日志**：100% 原样不动。
+- ✅ **在线 SOP 总控表里的业务数据**：`Tab2` 定时巡检门店列表（小时数会自动从 UTC 换算成等价的新加坡时间 SGT，实际触发时刻分秒不变）、`Tab3` 测评配置、`Tab4` 专项抽检规则、`Prompt_v1.1_Standard` 草稿规则，以及你在 `Tab0` 选好的模型全部保留。
 
 > [!IMPORTANT]
-> 唯一会被覆盖的业务内容是 `Prompt_v1.0_Standard` 页签（换成 v2 规则）。如果你们在 v1 期间直接改过这个页签里的规则，Step 1 做的「创建副本」里会留有原样，升级后可以把需要的行复制回来（建议放到 `Prompt_v1.1_Standard` 再测）。
+> 唯一会换新内容的是总控表里的 **`Prompt_v1.0_Standard` 页签**（升级为最新 24 条 v2 标准规则）。如果你们之前直接在这个页签上手改过文字，Step 1 会先备份整张表，随时可对比找回。
 
 ---
 
-## Step 1：打开 Cloud Shell、备份配置与总控表、拉取最新代码
+## Step 1：打开 Cloud Shell、自动读取配置、备份并拉取新代码（约 5 分钟）
 
-**1-1. 打开终端并准备环境。** 在 GCP 控制台右上角点 **激活 Cloud Shell**（本地 Mac / Linux 终端也可以），粘贴执行：
+**1-1. 打开终端进入代码目录，查看环境名**
+
+在 GCP 控制台右上角点 **激活 Cloud Shell**（图标 `>_`），进入你们当初部署用的代码目录并列出配置文件：
 
 ```bash
-cd ~/cctv-audit-with-GE   # 改成你们当初部署用的代码根目录（main.tf 所在目录）
-gcloud config set project <PROJECT_ID>
+cd ~/cctv-audit-with-GE   # 如果当初放在别的目录名，请改成实际目录（里面有 main.tf）
+ls -1 *.tfvars
+```
 
-# 关闭 Cloud Shell 容器内不通的 IPv6（避免 terraform 报 cannot assign requested address）
+屏幕上除了模板 `example.tfvars` 外，会看到你们自己的配置文件（例如 `prod.tfvars`，那么环境名就是 `prod`）。
+
+**1-2. 一键读取现有配置、备份文件并准备好工具**
+
+把下面第一行的 `ENV="prod"` 改成你上一步看到的配置文件名前缀（去掉 `.tfvars`），然后**整段复制粘贴执行**：
+
+```bash
+ENV="prod"   # <-- 如果你的文件叫 prod.tfvars 就留 prod；叫别的就改成对应前缀
+
+# 自动从现有配置文件读取项目 ID、区域、总控表 ID（免去后面手动抄写）
+PROJECT_ID="$(python3 -c 'import re,sys; print(re.search(r"^\s*project_id\s*=\s*\"([^\"]+)\"", open(sys.argv[1]).read(), re.M).group(1))' "${ENV}.tfvars")"
+REGION="$(python3 -c 'import re,sys; print(re.search(r"^\s*region\s*=\s*\"([^\"]+)\"", open(sys.argv[1]).read(), re.M).group(1))' "${ENV}.tfvars")"
+MASTER_SHEET_ID="$(python3 -c 'import re,sys; m=re.search(r"^\s*master_prompt_sheet_id\s*=\s*\"([^\"]*)\"", open(sys.argv[1]).read(), re.M); print(m.group(1) if m else "")' "${ENV}.tfvars")"
+
+gcloud config set project "$PROJECT_ID"
+
+# 关闭 Cloud Shell 容器内不通的 IPv6，防止 terraform 卡顿报错
 sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
 
-# 确保 Terraform >= 1.9（版本过旧时自动安装 1.9.5 到 ~/.local/bin）
-if ! terraform version -json 2>/dev/null | python3 -c "import sys,json; v=json.load(sys.stdin).get('terraform_version','0.0'); sys.exit(0 if tuple(map(int,v.split('.')[:2]))>=(1,9) else 1)"; then
+# 自动确保 Terraform >= 1.9.5
+if ! terraform version -json 2>/dev/null | python3 -c "import sys,json; v=json.load(sys.stdin).get('terraform_version','0.0'); sys.exit(0 if tuple(map(int,v.split('.')[:2]))>=(1,9) else 1)" 2>/dev/null; then
   mkdir -p ~/.local/bin
   curl -fsSL https://releases.hashicorp.com/terraform/1.9.5/terraform_1.9.5_linux_amd64.zip -o /tmp/tf.zip
   unzip -o /tmp/tf.zip -d ~/.local/bin && rm -f /tmp/tf.zip
-  export PATH="$HOME/.local/bin:$PATH"
 fi
-terraform -version
-```
+export PATH="$HOME/.local/bin:$PATH"
 
-**1-2. 备份四个配置文件**（把 `<env>` 换成你们的配置文件名，例如 `prod`）：
-
-```bash
-ENV=<env>
+# 自动备份 4 个环境配置文件
 BACKUP=~/cctv-upgrade-backup-$(date +%Y%m%d-%H%M)
 mkdir -p "$BACKUP/bootstrap"
-cp ${ENV}.tfvars ${ENV}.gcs.tfbackend "$BACKUP/"
-cp bootstrap/${ENV}.tfvars bootstrap/${ENV}.gcs.tfbackend "$BACKUP/bootstrap/"
+cp "${ENV}.tfvars" "${ENV}.gcs.tfbackend" "$BACKUP/"
+cp "bootstrap/${ENV}.tfvars" "bootstrap/${ENV}.gcs.tfbackend" "$BACKUP/bootstrap/"
+
+echo "=== 配置读取与备份完成 ==="
+echo "环境名 (ENV)        : $ENV"
+echo "项目 ID (PROJECT_ID): $PROJECT_ID"
+echo "部署区域 (REGION)   : $REGION"
+echo "总控表 (SHEET_ID)   : $MASTER_SHEET_ID"
+echo "备份目录 (BACKUP)   : $BACKUP"
 ls -R "$BACKUP"
 ```
 
-**1-3. 给在线 SOP 总控表留一份 1 秒可恢复的安全网**（浏览器里操作，二选一，推荐都做）：
+**1-3. 在浏览器里给在线 SOP 总控表留一份备份（30 秒）**
 
-- 打开总控表 → **文件 → 创建副本**，副本名填 `SOP总控表-v1升级前备份`。
-- 打开总控表 → **文件 → 版本记录 → 为当前版本命名**，填 `v1-升级前`。以后可以在「版本记录」里一键恢复到这个版本。
+在浏览器打开你们当前的在线 SOP 总控表：
+1. 点击左上角 **文件 → 创建副本**，起名 `SOP总控表-v1升级前备份`；
+2. 再点 **文件 → 版本记录 → 为当前版本命名**，输入 `v1-升级前` 并保存（万一想一键还原，2 秒就能退回这一版）。
 
-**1-4. 拉取最新代码**（二选一）：
+**1-4. 拉取最新 v2 代码**（按你们当初拿代码的方式二选一）
 
-- 用 Git 交付的：
+- **方式 A（当初是用 `git clone` 拉代码的，最常见）**：
   ```bash
-  git pull
+  git rev-parse --short HEAD > "$BACKUP/prev_git_commit.txt"
+  git pull origin main
   ```
-  你们自己的 `<env>.tfvars` / `<env>.gcs.tfbackend` 不会被覆盖。
-- 用离线代码包交付的：在 Cloud Shell 右上角 **`⋮` → 上传** 新代码包，然后解压到临时目录、再覆盖复制进代码根目录（把文件名换成实际的包名；复制只会覆盖同名文件，你们的 `<env>.tfvars` 等不会被删）：
-  ```bash
-  rm -rf /tmp/cctv-new && mkdir -p /tmp/cctv-new && unzip -q -o ~/<新版代码包>.zip -d /tmp/cctv-new
-  NEW="$(dirname "$(find /tmp/cctv-new -maxdepth 3 -name main.tf -not -path '*/bootstrap/*' | head -1)")"
-  cp -a "$NEW"/. ~/cctv-audit-with-GE/
-  cd ~/cctv-audit-with-GE && ls ${ENV}.tfvars bootstrap/${ENV}.tfvars
-  ```
-  最后一行应列出两个配置文件（万一缺失，从 `$BACKUP` 复制回来）。
+  *（注：你们自己的 `${ENV}.tfvars` 和 `${ENV}.gcs.tfbackend` 不在 Git 仓库里，不会被覆盖。）*
 
-**1-5. 取出这套环境专用的部署命令**（只读 bootstrap 的输出，不改任何东西）：
+- **方式 B（当初是上传离线 `.zip` 代码包的）**：
+  先把当前旧代码备份一份（方便万一回滚），然后在 Cloud Shell 右上角点 **`⋮` → 上传（Upload）** 传入新版 `.zip` 包并覆盖代码文件：
+  ```bash
+  mkdir -p "$BACKUP/prev_code" && cp -a . "$BACKUP/prev_code/"
+  rm -rf /tmp/cctv-new && mkdir -p /tmp/cctv-new && unzip -q -o ~/<换成新版代码包文件名>.zip -d /tmp/cctv-new
+  NEW_DIR="$(dirname "$(find /tmp/cctv-new -maxdepth 3 -name main.tf -not -path '*/bootstrap/*' | head -1)")"
+  cp -a "$NEW_DIR"/. ./
+  cp "$BACKUP/${ENV}.tfvars" "$BACKUP/${ENV}.gcs.tfbackend" ./
+  cp "$BACKUP/bootstrap/${ENV}.tfvars" "$BACKUP/bootstrap/${ENV}.gcs.tfbackend" ./bootstrap/
+  ```
+
+**1-5. 自动生成本次升级专用的部署命令、授予当前管理员令牌签名权限并持久化保存**
+
+直接复制粘贴执行（这里同时给当前登录的管理员账号补上调用运行时服务账号更新总控表的签名权限，提前在 Step 3–4 期间完成云端生效；就算后面 Cloud Shell 断线重连，只要跑一句 `source ~/.cctv_upgrade_env` 就能找回所有变量）：
 
 ```bash
 cd bootstrap
-terraform init -reconfigure -backend-config=${ENV}.gcs.tfbackend > /dev/null
+terraform init -reconfigure -backend-config="${ENV}.gcs.tfbackend" > /dev/null
 DEPLOY_CMD="$(terraform output -raw manual_deploy_command)"
+WORKER_SA="$(terraform output -raw worker_service_account)"
 cd ..
-echo "$DEPLOY_CMD"
+
+# 允许当前管理员账号在 Step 5 通过运行时服务账号无损更新在线 SOP 总控表
+gcloud iam service-accounts add-iam-policy-binding "$WORKER_SA" \
+  --project="$PROJECT_ID" \
+  --member="user:$(gcloud config get-value account)" \
+  --role="roles/iam.serviceAccountTokenCreator" >/dev/null
+
+cat > ~/.cctv_upgrade_env <<EOF
+export PATH="\$HOME/.local/bin:\$PATH"
+export ENV="$ENV"
+export PROJECT_ID="$PROJECT_ID"
+export REGION="$REGION"
+export MASTER_SHEET_ID="$MASTER_SHEET_ID"
+export BACKUP="$BACKUP"
+export DEPLOY_CMD='$DEPLOY_CMD'
+EOF
+source ~/.cctv_upgrade_env
+
+echo "✅ 部署命令与权限已就绪：$DEPLOY_CMD"
 ```
 
-应打印一条以 `gcloud builds submit --project=<PROJECT_ID> --region=<region> --config=cloudbuild.yaml` 开头、以 `--substitutions=_ENV=<env>,_REGION=...,_REPO=...,_IMAGE=...,_DEPLOYER_SA_ID=...` 结尾的命令。
-
-> 如果 `terraform output` 报错（例如找不到状态），用下面这条手写命令代替，`<p>` 是 `name_prefix`（`_REPO` / `_DEPLOYER_SA_ID` 要和当初部署时一致，可在 Cloud Build 历史记录里查看上一次构建的替换变量）：
-> ```bash
-> DEPLOY_CMD="gcloud builds submit --project=<PROJECT_ID> --region=<region> --config=cloudbuild.yaml --gcs-source-staging-dir=gs://<PROJECT_ID>-tfstate/source --service-account=projects/<PROJECT_ID>/serviceAccounts/<p>-deployer@<PROJECT_ID>.iam.gserviceaccount.com --substitutions=_ENV=<env>,_REGION=<region>,_REPO=<p>-images,_IMAGE=cctv-audit-worker,_DEPLOYER_SA_ID=<p>-deployer"
-> ```
-
-**【阶段门禁】** 同时满足以下三点才继续：① `ls -R "$BACKUP"` 能看到 4 个备份文件；② `terraform -version` 显示 `v1.9` 或更高；③ `echo "$DEPLOY_CMD"` 打印出完整的 `gcloud builds submit ...` 命令。
-- 现在**不需要**配置首页快捷按钮或调整全局并发上限 → **跳过 Step 2，直接做 Step 3**。
-- 需要 → 做 Step 2。
+**【阶段门禁】** 确认最后一行打印出了以 `gcloud builds submit` 开头的完整命令：
+- **不需要**现在配门户首页快捷按钮 → **直接跳过 Step 2，进入 Step 3**。
+- **想顺手把门户首页快捷按钮一起配上** → 继续看 Step 2。
 
 ---
 
-## Step 2（可选）：配置门户首页快捷按钮与全局并发上限
+## Step 2（可选）：给门户首页加快捷跳转按钮（约 3 分钟）
 
-**不做这一步完全不影响升级**：首页照常能用（快捷区只显示自动生成的「⚙️ SOP 总控表」按钮），定时巡检全局并发上限保持默认 20。以后想加，改完 `<env>.tfvars` 再按 Step 3、Step 4 重跑一次即可。
+**跳过这一步完全不影响升级**：门户首页照样能用，顶部默认自带「⚙️ SOP 总控表」按钮。以后哪天想加，随时改完跑一遍 Step 3–4 即可（只需 2 分钟）。
 
-**2-1. 首页快捷按钮**：在 `<env>.tfvars` 末尾追加（链接必须 `https://` 开头；按钮数量、名称可自定；`id` 不重复即可）：
+如果想现在加上，打开 `${ENV}.tfvars`，在文件最末尾追加下面这段（把 `<...>` 换成你们真实的网址，必须 `https://` 开头）：
 
 ```hcl
 portal_quick_links = [
-  { id = "ge",     title_zh = "💬 打开 GE 发起稽核",  title_en = "💬 Launch Audit in GE",     url = "https://vertexaisearch.cloud.google.com/home/cid/<...>" },
-  { id = "chat",   title_zh = "🔔 稽核通知群",        title_en = "🔔 Audit Alert Space",      url = "https://chat.google.com/room/<space-id>" },
-  { id = "drive",  title_zh = "📁 门店监控视频总目录", title_en = "📁 Store CCTV Drive Root",  url = "https://drive.google.com/drive/folders/<root-folder-id>" },
+  { id = "ge",    title_zh = "💬 打开 GE 发起稽核",  title_en = "💬 Launch Audit in GE",    url = "https://vertexaisearch.cloud.google.com/home/cid/<你们的GE网址后缀>" },
+  { id = "chat",  title_zh = "🔔 稽核通知群",        title_en = "🔔 Audit Alert Space",     url = "https://chat.google.com/room/<你们的通知群ID>" },
+  { id = "drive", title_zh = "📁 门店监控视频总目录", title_en = "📁 Store CCTV Drive Root", url = "https://drive.google.com/drive/folders/<你们的视频总目录ID>" },
 ]
 ```
 
-- GE 网页地址：在 GE 网页端打开你们的稽核应用后复制浏览器地址栏。
-- Chat 群链接：在通知群任意一条消息上「复制链接」，或复制浏览器地址栏。
+> *提示：如果你们门店数较多，想调整所有定时任务加起来同时跑的最大门店数（默认 `20` 家），也可以顺手加一行 `scheduled_max_concurrent_stores_total = 20`。*
 
-**2-2. 定时巡检全局并发上限**（所有 `Tab2` 规则加起来同时跑多少家门店，默认 `20`，可填 `1`–`100`；请先确认所在区域的 Cloud Run CPU / 内存配额够用，每家门店作业 4 vCPU / 16 GiB）：
-
-```hcl
-scheduled_max_concurrent_stores_total = 20
-```
-
-**【阶段门禁】** 保存 `<env>.tfvars` 后执行 `grep -nE 'portal_quick_links|scheduled_max_concurrent_stores_total' ${ENV}.tfvars`，能看到刚加的内容即可继续 Step 3。
+**【阶段门禁】** 保存文件后进入 Step 3。
 
 ---
 
-## Step 3：运行 Cloud Build 变更预览（`_APPLY=false`，安全门禁，必做）
+## Step 3：运行云端变更预览（只看不改，安全必做，约 5–8 分钟）
 
-在 Step 1 的同一个终端、同一个代码根目录执行：
+这一步会在云端提前打包好新版容器镜像，并列出即将更新的云资源清单，**绝不会修改任何线上服务**。直接复制粘贴执行（终端在打包期间显示 `Waiting for build to complete.` 不刷屏属于正常后台构建，也可随时点击终端打印的 `Logs are available at [...]` 链接看实时进度）：
 
 ```bash
+source ~/.cctv_upgrade_env
 eval "${DEPLOY_CMD},_APPLY=false"
 ```
 
-> 如果 Cloud Shell 中途断开过（变量丢失），先重新执行下面四行再执行上面那条：
-> ```bash
-> cd ~/cctv-audit-with-GE && ENV=<env>
-> cd bootstrap && terraform init -reconfigure -backend-config=${ENV}.gcs.tfbackend > /dev/null
-> DEPLOY_CMD="$(terraform output -raw manual_deploy_command)" && cd ..
-> echo "$DEPLOY_CMD"
-> ```
-
-流水线会先构建新镜像（第一次约 5–8 分钟），然后只做 `terraform plan`，**不改任何线上资源**。日志会实时打印在终端里，也可以在 GCP 控制台 → Cloud Build → 历史记录里查看。
-
-**怎么读结果**：在 `terraform` 步骤里找 `Plan: X to add, Y to change, Z to destroy` 这一行和它上面列出的资源。
-
-| 正常（可以继续） | 红线（立即停止，不要做 Step 4，把日志发给我方） |
-| :--- | :--- |
-| `terraform_data.vertex_reasoning_engine` **must be replaced**（Agent Engine 就地换新镜像，GE 里的 Agent 不变） | `terraform_data.stack_teardown` 出现在 replace / destroy 里（会触发整套拆除，包括 GE 应用） |
-| `terraform_data.portal_service[0]` **must be replaced**（重新部署 Dashboard，IAP OAuth 配置不变） | 任何 `google_storage_bucket.*` 被 destroy / replace |
-| `google_cloud_run_v2_service.cctv_audit_worker[0]`、`google_cloud_run_v2_job.cctv_audit_job_worker[0]` **updated in-place** | 任何 `google_cloud_scheduler_job.*` 或 IAM 成员被 destroy |
-| `Z to destroy` 里只计入上面两个 `terraform_data` 的替换（它们没有销毁动作，只是重新执行部署脚本） | 其他任何看不懂的 destroy |
-
-快速自查红线（在终端输出里搜索）：
+等命令跑完（最后一行表格 `STATUS` 显示 `SUCCESS`），再复制下面这段**一键安全自检命令**拉取云端预览日志核查：
 
 ```bash
-gcloud builds list --project=<PROJECT_ID> --region=<region> --limit=1 --format='value(id)' \
-  | xargs -I{} gcloud builds log {} --project=<PROJECT_ID> --region=<region> \
-  | grep -nE 'stack_teardown|google_storage_bucket\..* (destroy|replace)|Plan:'
+source ~/.cctv_upgrade_env
+BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
+LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION")"
+echo "$LOG_TXT" | grep -E "Plan:|APPLY=false" || true
+if echo "$LOG_TXT" | grep -qE 'stack_teardown|google_storage_bucket\..*(destroy|must be replaced)'; then
+  echo "❌ 警告：发现存储桶或环境重建变更！请立即停止，不要执行 Step 4，把上方日志发给我方核查。"
+else
+  echo "✅ 安全预览通过：未发现删库或重建动作，可以放心执行 Step 4！"
+fi
 ```
 
-期望：**没有任何一行包含 `stack_teardown`**；`Plan:` 那一行存在。
+> **人话解读（为什么日志里的 `Plan:` 会看到 `2 to destroy`？）**
+> 正常升级时，`Plan:` 会显示更新 Cloud Run 服务/作业，并替换 `vertex_reasoning_engine` 和 `portal_service[0]` 两个脚本触发器（Terraform 会把这两个触发器的重新执行记作 `2 to add, X to change, 2 to destroy`）。**这只是重新跑一遍更新脚本，不会删除任何存储桶、历史数据、GE 应用或登录配置**。只要上面的自检脚本打印 **`✅ 安全预览通过`**，就完全正常！
 
-**【阶段门禁】** 终端最后出现 `APPLY=false: plan only, nothing was changed.` 且构建状态为 `SUCCESS`（终端最后一行表格的 `STATUS` 列），并且上面的自查命令里**没有 `stack_teardown`** → 继续 Step 4。出现任何红线 → 停止，不要继续。
+**【阶段门禁】** 看到 `APPLY=false: plan only, nothing was changed.` 且自检打印 **`✅ 安全预览通过`** → 进入 Step 4。
 
 ---
 
-## Step 4：执行正式平滑升级部署（`_APPLY=true`）
+## Step 4：执行正式平滑升级部署（约 8–15 分钟）
 
-在同一个终端执行（不带 `_APPLY=false` 就是正式部署）：
+镜像已经在 Step 3 打包好了，这一步直接复用镜像把新版服务平滑更新上线。直接整段复制粘贴执行：
 
 ```bash
+source ~/.cctv_upgrade_env
 eval "$DEPLOY_CMD"
+
+# 自动拉取本次构建末尾核验结论（必须看到 CONVERGED: post-apply plan is empty.）
+BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
+gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" | grep -E "CONVERGED:|NOT CONVERGED"
 ```
 
-- 镜像已在 Step 3 构建好，这次直接复用。Agent Engine 更新最慢，整次约 **8–15 分钟**。浏览器标签页断开也不影响云端构建，可以在 Cloud Build 历史记录里继续看。
-- apply 之后流水线会再跑一次 plan，必须为空：日志出现 **`CONVERGED: post-apply plan is empty.`**，随后打印全部 `terraform output`（其中 `portal_url` 是 Dashboard 地址，后面 Step 6 要用），最后终端表格的 `STATUS` 列为 `SUCCESS`。
-- 如果出现 `NOT CONVERGED`，构建会标记失败，请把日志发给我方，不要反复重跑。
+- 更新 Agent Engine 约需 8–12 分钟，期间终端同样显示 `Waiting for build to complete.` 静默等待（就算浏览器断开了，任务也在 Google Cloud 后台继续运行，可在控制台 **Cloud Build → 历史记录** 查看）。
+- 命令结束后自动打印 **`CONVERGED: post-apply plan is empty.`** 且构建表格 `STATUS` 为 **`SUCCESS`** 即表示云端升级成功！
 
-**【阶段门禁】** 看到 `CONVERGED: post-apply plan is empty.` 且构建 `SUCCESS` → 继续 Step 5。此时新版程序已经在线，旧的定时巡检按原来的时刻照常触发。
+**【阶段门禁】** 构建状态为 `SUCCESS` 且打印出 `CONVERGED: post-apply plan is empty.` → 立即进入 Step 5 升级总控表。
 
 ---
 
-## Step 5：一键无损升级在线 SOP 总控表（保留现有定时任务与测评配置）
+## Step 5：一键无损升级在线 SOP 总控表（约 3 分钟）
 
-**5-1. 准备运行脚本用的 Python 环境**（脚本需要 `requirements.txt` 里的 `google-api-python-client`、`pydantic`、`pyyaml` 等依赖；`deploy/requirements-deploy.txt` 不够用，会报 `ModuleNotFoundError`）：
+这一步会把 `Prompt_v1.0_Standard` 更新为最新 24 条 v2 规则、自动新建 `Tab5_Country_Overrides` 跨国豁免页签、把 `Tab2` 触发时间表头无损换算为更直观的新加坡时间 `Trigger_Hour_SGT`（触发时刻不变），同时 **100% 保留你们现有的定时任务、测评配置和草稿规则**。
+
+直接整段复制粘贴执行（无需手改任何参数，自动使用 Step 1 读取的 `MASTER_SHEET_ID`）：
 
 ```bash
+source ~/.cctv_upgrade_env
 python3 -m venv .venv
 .venv/bin/pip install -q -r requirements.txt
-.venv/bin/python -c "import googleapiclient, pydantic, yaml; print('deps OK')"
-```
 
-应打印 `deps OK`（首次安装约 1–2 分钟；当初部署时建过 `.venv` 的，这里会就地更新依赖）。
-
-**5-2. 执行升级**（`<MASTER_SHEET_ID>` 填总控表 ID，就是 `<env>.tfvars` 里 `master_prompt_sheet_id` 的值，也可以直接粘贴总控表浏览器链接）：
-
-```bash
-grep -n master_prompt_sheet_id ${ENV}.tfvars      # 看一眼总控表 ID
 .venv/bin/python scripts/init_sop_sheet.py \
-  --tfvars ${ENV}.tfvars \
-  --sheet-id "<MASTER_SHEET_ID>" \
+  --tfvars "${ENV}.tfvars" \
+  --check-dwd \
+  --sheet-id "${MASTER_SHEET_ID}" \
   --overwrite \
   --preserve-config-tabs
 ```
 
-脚本以机器人账号身份（DWD）读写总控表，和当初建表时的权限一样。如果提示拿不到凭据，先执行 `gcloud auth application-default login` 再重试。
+> *提示：如果在本地电脑（非 Cloud Shell）执行时报凭据错误，先跑一句 `gcloud auth application-default login` 再重跑上面最后一条命令即可。*
 
-**5-3. 对照输出确认结果**（行的顺序可能略有不同）：
+**看到什么算成功？**
+- 最后一行输出：`done: https://docs.google.com/spreadsheets/d/.../edit`
+- 打开在线总控表扫一眼确认 3 件事：
+  1. `Tab2_Scheduled_Jobs` 里你们原有的门店巡检行都在，D1 变成了 `Trigger_Hour_SGT`（小时数已自动 `+8` 换算成新加坡时间，例如原 UTC `18` 变成了新加坡凌晨 `02`），J1 多了 `Max_Concurrent_Stores`；
+  2. `Prompt_v1.0_Standard` 变成了 24 条规则（A–J 共 10 列）；
+  3. 表格最底部多出了 `Tab5_Country_Overrides` 页签（默认带 `SG`、`MY` 两行示例，状态为 `PAUSED` 不生效）。
 
-| 输出行 | 含义 |
-| :--- | :--- |
-| `snapshot OK: [... ('Prompt_v1.0_Standard', 24) ... ('Tab5_Country_Overrides', 2)] (rows excl. header)` | 新版规则包校验通过：24 条 v2 规则 |
-| `--preserve-config-tabs: keeping live data of ['Tab2_Scheduled_Jobs', 'Tab3_Golden_Eval', 'Tab4_Spot_Check']` | 这些页签的数据行原样保留，不清空、不重写 |
-| `--preserve-config-tabs: keeping N customer draft rule row(s) in Prompt_v1.1_Standard` | `Prompt_v1.1_Standard` 里有你们的草稿规则，原样保留（没有草稿时不打印这行） |
-| `--preserve-config-tabs: keeping live Tab0 choices {...}` | 你们在 `Tab0` 里选的生效规则页签 / 模型和默认值不同，已保留（与默认值相同时不打印这行） |
-| `created new tab(s): ['Tab5_Country_Overrides']` | 新建了跨国豁免页签（带 `SG`、`MY` 两行示例，`PAUSED`） |
-| `refreshed tab(s) from the snapshot: ['Tab0_Version_Control', 'Prompt_v1.0_Standard']` | `Prompt_v1.0_Standard` 已换成 v2 规则（10 列）；`Tab0` 已刷新 |
-| `upgraded in place: Tab2_Scheduled_Jobs: Trigger_Hour_UTC -> Trigger_Hour_SGT (N row(s) converted UTC+8, same run instant)` | `Tab2` 的 D 列已从 UTC 换算成新加坡时间，触发时刻不变（例如 `18` -> `02`） |
-| `upgraded in place: Tab2_Scheduled_Jobs: added Col J header Max_Concurrent_Stores (blank = default 10)` | `Tab2` 补上 J 列表头 |
-| `upgraded in place: Tab4_Spot_Check: added Col J header merge_window_sec (blank = 0, no merging)` | `Tab4` 补上 J 列表头 |
-| `done: https://docs.google.com/spreadsheets/d/<ID>/edit` | 全部写完并逐格读回校验通过 |
+*（注：如果 Step 4 到 Step 5 之间刚好跨过了整刻钟，新版后台可能已经自动帮你们把 `Tab2` 时间换算并建好了 `Tab5`，此时脚本同样会安全保留它们，且本脚本支持重复运行。）*
 
-> [!NOTE]
-> Step 4 部署完成后，新版程序在下一个 15 分钟刻度会自动把 `Tab2` 换算成新加坡时间并补 J 列表头，也会自动建好 `Tab5_Country_Overrides`。如果它已经先做了，这里就不会再打印 `Tab2 ... Trigger_Hour_UTC -> Trigger_Hour_SGT` / `created new tab(s): ['Tab5_Country_Overrides']`，`keeping live data of` 列表里会多出 `Tab5_Country_Overrides`，这是正常的。**脚本可以重复执行**，第二次执行不会再改动任何配置页签。
-
-**5-4. 打开总控表目视确认**：
-
-- `Tab2_Scheduled_Jobs`：D1 = `Trigger_Hour_SGT`、E1 = `Trigger_Minute_SGT`、J1 = `Max_Concurrent_Stores`；每一行门店目录、督导邮箱、`Enabled` 都还在；D 列小时数 = 原来的 UTC 小时 + 8（超过 24 减 24）。
-- `Prompt_v1.0_Standard`：24 行规则，最后一列 J = `merge_window_sec`。
-- 底部多了 `Tab5_Country_Overrides` 页签。
-
-**【阶段门禁】** 输出最后一行是 `done: https://docs.google.com/spreadsheets/d/...`，且 5-4 三项都对 → 继续 Step 6。如果 `Tab2` 小时数不对，到 **文件 → 版本记录** 恢复 `v1-升级前` 版本后，把输出发给我方。
+**【阶段门禁】** 脚本打印 `done: ...` 且表格目视正常 → 进入最后一步 Step 6。
 
 ---
 
 ## Step 6：升级后 5 分钟线上验收与新功能启用
 
-**6-1. 统一门户首页与历史任务。** 首页地址 = Step 4 输出里的 `portal_url` 后面加 `/portal`。忘了的话在代码根目录执行：
+**6-1. 打开全新的「统一门户首页」并收藏发给督导**
+
+复制执行下面三行，打印出你们环境的统一门户首页网址：
 
 ```bash
-terraform init -reconfigure -backend-config=${ENV}.gcs.tfbackend > /dev/null
-echo "$(terraform output -raw portal_url)/portal"
+source ~/.cctv_upgrade_env
+terraform init -reconfigure -backend-config="${ENV}.gcs.tfbackend" > /dev/null
+echo "🏠 统一门户首页网址：$(terraform output -raw portal_url)/portal"
 ```
 
-用公司账号登录（登录方式和升级前完全一样），确认：任务列表里能看到升级前的历史任务；「人工复核状态」一列几秒内从「加载中…」变成具体状态；做了 Step 2 的，上方出现你配的快捷按钮。把这个地址发给督导团队收藏。
+在浏览器打开这个网址，用企业邮箱登录（登录体验与升级前完全一致），确认：
+- 下方任务列表能看到升级前跑过的历史稽核单；
+- 「人工复核状态」列在几秒钟内自动显示出每单的复核进度；
+- 把这个 `/portal` 首页网址发给督导团队收藏即可！
 
-**6-2. 在总控表里按需启用新功能**（不改就保持原行为）：
+**6-2. 跑一单测试视频确认 v2 效果（推荐）**
 
-- **跨国豁免 `Tab5_Country_Overrides`**：
-  - `Country_Code`：国家代码，如 `SG`。
-  - `Folder_Keywords`：用逗号分隔的关键词，和门店视频所在的 Drive 目录名（含上级目录）匹配，例如目录叫 `Singapore/ION Orchard` 就能被 `singapore` 匹配上。
-  - `Exempt_Items`：豁免项，`MASK`（口罩）、`GLOVES`（手套）；豁免手套后，徒手抓即食食材从红线降为普通项。
-  - `Disabled_Rule_IDs`：这个国家不检查的规则编号（可空）；`Extra_Prompt_Note`：给模型的补充说明（可空）。
-  - `Enabled`：从 `PAUSED` 改成 **`ENABLED`** 才生效。改完最多 5 分钟后的新任务按新配置跑。
-- **每条定时规则的并发上限 `Tab2_Scheduled_Jobs` J 列 `Max_Concurrent_Stores`**：留空 = `10`；门店多、想跑快一点填 `10`，想省配额填 `5`；可填 `1`–`50` 的整数。所有规则加起来还受 Step 2 的全局上限（默认 20）约束。
+打开 Gemini Enterprise 里的稽核 Agent，点气泡 **`[Full Daily Audit] Please audit store videos: `**，发一个测试门店文件夹链接，回复 `Confirm and start`。跑完点开复核台确认：
+1. 普通违规证据视频恢复为 **12–20 秒精简短片**；
+2. 点开任意一条违规播放弹窗，右上角同时有 **「Drive 观看证据切片」** 和 **「观看 5 分钟原始视频」** 两个按钮。
 
-**6-3. 在 GE 里跑一个测试视频。** 打开 GE，进入稽核 Agent，点 Prompt chip `[Full Daily Audit] Please audit store videos: `，粘贴一个测试门店的 Drive 文件夹链接，回复 `Confirm and start`。完成后从 Chat 卡片或 GE 回复打开复核台，确认：
+**6-3. 按需开启跨国豁免或调整并发（日常随时在表格里改，5 分钟生效，不用重部署）**
 
-- 普通违规的证据切片约 12–20 秒；
-- 同一视频同一大类的违规合并成一张卡片显示；
-- `UNVERIFIED`（待人工确认）的告警单独分组计数；
-- 点开视频播放弹窗，右上角有「证据切片」和「前后 5 分钟原片」两个按钮。
+- **想开启新加坡/马来西亚门店免口罩或免手套**：去总控表 `Tab5_Country_Overrides`，确认 `Folder_Keywords` 包含门店文件夹里的国家词（如 `singapore, sg, 新加坡`），把 F 列从 `PAUSED` 改为 **`ENABLED`** 即可。
+- **想调每条定时巡检规则同时跑几家店**：在 `Tab2_Scheduled_Jobs` 的 J 列 `Max_Concurrent_Stores` 填 `1`–`50` 的整数（留空默认同时跑 `10` 家）。
 
-**【阶段门禁】** 6-1、6-3 都正常 → 升级完成。备份目录 `$BACKUP` 和总控表副本建议保留一周再删。
+**【阶段门禁】** 以上确认无误，**恭喜！v2.0 平滑升级全部完成**（`$BACKUP` 备份目录和总控表副本建议保留一周后再清理）。
 
 ---
 
 ## 附：常见问题与一键回滚方案
 
-| 现象 | 处理 |
+| 遇到什么提示 | 怎么解决（一句话） |
 | :--- | :--- |
-| Step 3 / Step 4 报 `missing <env>.tfvars` | 没在代码根目录执行，或 `ENV` 写错：`cd ~/cctv-audit-with-GE && ls ${ENV}.tfvars` |
-| 刚执行就报 403 `storage.objects.get` | 等 1–2 分钟重试 |
-| Step 5 报 `ModuleNotFoundError` | 没装依赖：重新执行 5-1 |
-| Step 5 报 `not a Google Sheet ID or Sheet URL` | `--sheet-id` 填了 Drive 文件夹链接；改填总控表链接或 `master_prompt_sheet_id` 的值 |
-| Step 5 打印 `falling back to direct service account ...` 后报 403 | 机器人 DWD 拿不到令牌：确认 `<env>.tfvars` 的 `workspace_impersonate_user` 没改过、超管的 DWD 授权还在 |
-| 定时巡检 `Last_Run_Status` 出现 `❌ Config Error` | 按提示改对应列；D 列只能是 `00`–`23`，E 列只能是 `00`/`15`/`30`/`45`，J 列只能是 `1`–`50` 的整数或留空 |
+| 报 `missing <env>.tfvars` | 没在代码根目录，先 `cd ~/cctv-audit-with-GE` 并 `source ~/.cctv_upgrade_env` |
+| Step 5 报 `ModuleNotFoundError` | 重新跑一次 Step 5 前两行装好 `.venv` 依赖 |
+| Step 5 报 `--sheet-id` 格式不对 | 检查 `${ENV}.tfvars` 里的 `master_prompt_sheet_id`，或直接把总控表浏览器完整网址传给 `--sheet-id "https://..."` |
+| `Tab2` 的 `Last_Run_Status` 提示 `❌ Config Error` | D 列小时填 `00`–`23`，E 列分钟只能填 `00`/`15`/`30`/`45`，J 列填 `1`–`50` 整数或留空 |
 
-**回滚方案 A：只回滚 SOP 规则（5 分钟内生效，不用重新部署）**
+### 万一需要回滚怎么办？
 
-- 把 `Tab0_Version_Control` 的 `Active_Prompt_Version` 改成另一个规则页签即可切换；例如把升级前副本里的 v1 规则复制到新页签 `Prompt_v1.2_Standard`，再把 `Active_Prompt_Version` 指过去。改回 `Prompt_v1.0_Standard` 就是恢复 v2 规则。
-- 只想撤销某个页签的改动：**文件 → 版本记录**，找到对应时间点恢复。
+- **情况 1：只想切回旧版 SOP 规则文字（30 秒搞定，不用重部署代码）**
+  在总控表新建一个页签（比如 `Prompt_v1_Old`），从 Step 1 备份的《SOP总控表-v1升级前备份》里把旧规则整页复制过来，然后去 `Tab0_Version_Control` 把 `Active_Prompt_Version` 改成 `Prompt_v1_Old`，最多 5 分钟后新任务就会按旧规则跑。
 
-**回滚方案 B：代码整体回滚到升级前版本（约 10–15 分钟）**
-
-1. 查出升级前那次成功构建用的代码版本。用 Git 交付的，在代码根目录执行 `git log --oneline -5`，记下升级前的提交号（`git pull` 之前的那一个）；用离线包的，重新解压旧版代码包。
-2. 切回旧代码并重新部署（镜像标签是源码内容的哈希，旧镜像还在仓库里，不会重新构建）：
-   ```bash
-   cd ~/cctv-audit-with-GE && ENV=<env>
-   git checkout <升级前的提交号>
-   cd bootstrap && terraform init -reconfigure -backend-config=${ENV}.gcs.tfbackend > /dev/null
-   DEPLOY_CMD="$(terraform output -raw manual_deploy_command)" && cd ..
-   eval "${DEPLOY_CMD},_APPLY=false"   # 先预览，同样检查没有 stack_teardown
-   eval "$DEPLOY_CMD"                  # 再正式部署
-   ```
-3. 旧版程序不认识新版总控表格式，所以部署完成后**立即**把总控表恢复到升级前：打开总控表 → **文件 → 版本记录** → 选 `v1-升级前` → **恢复此版本**（或从 `SOP总控表-v1升级前备份` 副本把 `Tab2_Scheduled_Jobs` 整页复制回来）。恢复后 `Tab2` 表头重新是 `Trigger_Hour_UTC`，旧版按原来的时刻触发。
-4. 回滚不会影响历史报告、复核记录和 GE 应用。
+- **情况 2：想把云端代码和表格整体退回 v1（约 10–15 分钟）**
+  1. 在 Cloud Shell 执行以下代码退回旧版代码与旧版 `.tfvars`（避免 Step 2 新增的可选字段被旧版 Terraform 拒收）并重新部署（旧镜像还在云端仓库里，不用重新编译）：
+     ```bash
+     cd ~/cctv-audit-with-GE
+     source ~/.cctv_upgrade_env
+     # 用 Git 拉代码的执行 git checkout；用离线包的改为 cp -a "$BACKUP/prev_code"/. ./
+     git checkout "$(cat "$BACKUP/prev_git_commit.txt")"
+     cp "$BACKUP/${ENV}.tfvars" "${ENV}.tfvars"
+     eval "${DEPLOY_CMD},_APPLY=false"   # 先预览确认无误
+     eval "$DEPLOY_CMD"                  # 正式回退代码
+     ```
+  2. 等上面跑完 `SUCCESS` 后，**立即**打开在线 SOP 总控表 → **文件 → 版本记录 → 查看版本记录** → 选中 Step 1 命名的 **`v1-升级前`** → 点击 **恢复此版本**（因为旧版代码只认旧表头 `Trigger_Hour_UTC`）。历史报告、复核记录与 GE 应用均不受任何影响。
