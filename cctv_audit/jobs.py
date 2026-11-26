@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,12 +25,23 @@ import urllib.request
 import uuid
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
-from .agentic_auditor import Finding, TokenLedgerRow
+from .agentic_auditor import (
+    Finding,
+    ResolvedPriorState,
+    TokenLedgerRow,
+    UnclosedCarryoverState,
+    deduplicate_overlapping_findings,
+    split_violation_counts,
+)
 from .video_ingestor import InspectFolderResponse
+
+
+def posixpath_basename(name: str) -> str:
+    return name.rsplit("/", 1)[-1]
 
 # Bucket name no stack derives (main.tf: <project>-<name_prefix>-staging) and that is never deployed:
 # local runs / tests use it so that nothing reaches a live bucket unless explicitly running in the cloud.
@@ -44,6 +57,9 @@ class JobState(str, Enum):
     RUNNING = "running"
     DONE = "done"
     FAILED = "failed"
+    # M5 (R13-M-09): scheduled store waiting for a global / per-rule concurrency slot (non-terminal).
+    # Rolling back to a v1 image requires scripts/drain_or_downgrade_queued_jobs.py first.
+    QUEUED = "queued"
 
 
 TERMINAL_STATES = frozenset({JobState.REJECTED, JobState.DONE, JobState.FAILED})
@@ -82,6 +98,25 @@ class SegmentCheckpoint(BaseModel):
     carryover_state_summary: str = ""
     findings: List[Finding] = Field(default_factory=list)
     ledger_row: TokenLedgerRow
+    # M3 (§1.2.2): structured carryover + two-phase clip commit (all defaulted for legacy JSON).
+    end_of_clip_verification: str = ""
+    resolved_prior_states: List[ResolvedPriorState] = Field(default_factory=list)
+    unclosed_states: List[UnclosedCarryoverState] = Field(default_factory=list)
+    slice_gcs_uri: str = ""
+    slice_duration_sec: float = 0.0
+    slice_start_offset_sec: float = 0.0
+    calibrated_wall_clock_start: str = ""
+    # False right after inference is persisted and before its evidence clips are uploaded (F-06):
+    # a resume then cuts the clips from the source without re-calling Gemini.
+    clips_completed: bool = True
+    # Store-report Plan A: True once this slice's video went through intra-video Filter 3 closure,
+    # cross-slice dedup and per-(video, rule_id) aggregation before its clips were cut. Legacy
+    # checkpoints (False) are closed / deduplicated / aggregated again at report time instead.
+    video_aggregated: bool = False
+    # Slice 0 only: True once the PREVIOUS video's last-slice UNVERIFIED rows were closed (Filter 3) by
+    # this video's raw, pre-aggregation origin rows; that closure is persisted on the previous video's
+    # checkpoint in the same save, so the report-time pass skips this cross-video pair.
+    prior_video_closed: bool = False
 
 
 class AuditJob(BaseModel):
@@ -163,16 +198,103 @@ class AuditJob(BaseModel):
         description="Total findings count in the report Sheet when review progress was last recorded (-1 = unknown)",
     )
     review_counts_updated_at: float = Field(default=0.0)
+    prompt_source: str = Field(
+        default="",
+        description=(
+            "Provenance of the SOP rules this job ran with: 'bundled_zero_gws', 'master_sheet/<tab>' or "
+            "'cache@<UTC>/<tab>' when an in-process Master Sheet snapshot was served after a transient failure."
+        ),
+    )
+    # M3 / Module 4 (F-15): `violations_found` counts formal CONFIRMED+SUSPECTED only once
+    # `counts_split_v2` is True; UNVERIFIED (Pending Manual Check) events are counted separately.
+    unverified_count: int = 0
+    red_line_count: int = 0
+    counts_split_v2: bool = False
+    # M4 / Module 5: country override profile resolved from the folder ancestry (empty = global rules).
+    country_code: str = ""
+    matched_country_folder: str = ""
+    country_exempt_items: List[str] = Field(default_factory=list)
+    country_match_note: str = ""
+    # Folder ancestry (leaf store folder first) captured by scheduled discovery; empty -> resolved at start.
+    ancestor_names: List[str] = Field(default_factory=list)
+    ancestor_boundary_reached: bool = False
+    # M5 (R13-H-03 / R13-H-04): fencing-token single dispatch + Cloud Run container identity.
+    pending_dispatch_token: str = ""
+    active_dispatch_token: str = ""
+    active_execution: str = ""
+    active_task_attempt: int = -1
+    # Set only on detail-less portal-home summaries built from GCS object metadata (never persisted).
+    _summary_planned_segments: Optional[int] = PrivateAttr(default=None)
+
+    @property
+    def planned_segments_count(self) -> int:
+        """Planned slice count: preflight report, else the summary metadata value, else checkpoints so far."""
+        if self.preflight_report is not None:
+            return int(self.preflight_report.planned_segments_count)
+        if self._summary_planned_segments is not None:
+            return int(self._summary_planned_segments)
+        return len(self.completed_segments)
+
+    @field_validator("state", mode="before")
+    @classmethod
+    def _unknown_state_to_ready(cls, v: Any) -> Any:
+        """Unknown persisted states map to READY (never FAILED, which the watchdog would auto-resume)."""
+        if isinstance(v, JobState):
+            return v
+        raw = getattr(v, "value", v)
+        try:
+            return JobState(str(raw).strip().lower())
+        except ValueError:
+            logger.warning("Unknown persisted AuditJob state %r; mapping to READY", v)
+            return JobState.READY
 
     @property
     def is_terminal(self) -> bool:
         return self.state in TERMINAL_STATES
 
+    def resolved_violation_and_unverified_counts(self) -> tuple[int, int]:
+        """(formal violations, pending-manual-check UNVERIFIED) for any job JSON generation.
+
+        v2 jobs return their stored split; legacy jobs with checkpoints are recomputed per file with the
+        production dedup; legacy jobs without checkpoints keep their old single count (and 0).
+        """
+        formal, unverified, _red = self.resolved_split_counts()
+        return formal, unverified
+
+    def resolved_split_counts(self) -> tuple[int, int, int]:
+        """(formal violations, UNVERIFIED, formal RED_LINE) — the ONE split shared by jobs/portal/scheduler.
+
+        `counts_split_v2` jobs are trusted as stored (even when 0). Legacy jobs with checkpoints are
+        recomputed per file through `deduplicate_overlapping_findings` + `split_violation_counts`, so an
+        overlap-zone duplicate or an UNVERIFIED row is never counted as a formal / red-line violation.
+        """
+        if self.counts_split_v2:
+            return int(self.violations_found), int(self.unverified_count), int(self.red_line_count)
+        if not self.completed_segments:
+            return int(self.violations_found), 0, int(self.red_line_count)
+        by_file: Dict[str, List[Finding]] = {}
+        for key in sorted(
+            self.completed_segments,
+            key=lambda k: (self.completed_segments[k].file_id, self.completed_segments[k].segment_index),
+        ):
+            ckpt = self.completed_segments[key]
+            by_file.setdefault(ckpt.file_id, []).extend(ckpt.findings)
+        formal = unverified = red = 0
+        for findings in by_file.values():
+            f_cnt, u_cnt, r_cnt = split_violation_counts(deduplicate_overlapping_findings(findings))
+            formal += f_cnt
+            unverified += u_cnt
+            red += r_cnt
+        return formal, unverified, red
+
 
 class UserScopedJobStore:
     """Write-through JobStore strictly partitioned by `user_id` (email) with Zero-DB disk/GCS state."""
 
-    MAX_JOBS_PER_USER: int = 50
+    # M5 (EC-1): a 60-store daily batch keeps ~40 days of history per supervisor in memory / on the portal.
+    MAX_JOBS_PER_USER: int = 2500
+    # Pagination guard for `objects.list` (1000 items per page) on cold-start syncs.
+    GCS_LIST_MAX_PAGES: int = 50
 
     def __init__(
         self,
@@ -187,6 +309,13 @@ class UserScopedJobStore:
         self._gcs_bucket: str = raw_bucket.replace("gs://", "").strip("/")
         self._gcs_store: Optional[Dict[str, str]] = gcs_store
         self._gcs_blob_versions: Dict[str, str] = {}
+        # M5 (R2-L-08): portal-home summary channel, physically isolated from `_by_user` /
+        # `_gcs_blob_versions` so detail-less metadata summaries can never poison `get()` / `save_cas()`.
+        self._summaries_by_user: Dict[str, Dict[str, AuditJob]] = {}
+        self._summary_blob_versions: Dict[str, str] = {}
+        self._summary_legacy_index: Dict[str, tuple[str, str]] = {}
+        # Serialises the read-compare-write of `save_cas` for the local / in-memory backends.
+        self._cas_lock = threading.Lock()
 
     @staticmethod
     def _blob_version_token(item: Dict[str, Any]) -> str:
@@ -246,8 +375,149 @@ class UserScopedJobStore:
             or os.environ.get("ENABLE_GCS_STATE_SYNC")
         )
 
+    @staticmethod
+    def _obj_name(job: AuditJob) -> str:
+        return f"jobs/{_user_bucket_slug(job.user_id)}/{job.job_id}.json"
+
+    @staticmethod
+    def job_summary_metadata(job: AuditJob) -> Dict[str, str]:
+        """GCS custom metadata (all string values, < 1.2 KB) carrying every column the portal home renders,
+        so a cold `/api/portal/home` is served from `objects.list` alone (design §5.4.1, R3-L-03)."""
+        planned = (
+            job.preflight_report.planned_segments_count
+            if job.preflight_report is not None
+            else len(job.completed_segments)
+        )
+        return {
+            "state": job.state.value,
+            "batch_id": job.batch_id or "",
+            "folder_name": (job.folder_name or "")[:120],
+            "folder_id": job.folder_id or "",
+            "drive_url": job.drive_url or "",
+            "report_sheet_url": job.report_sheet_url or "",
+            "user_id": job.user_id,
+            "created_at": str(job.created_at),
+            "updated_at": str(job.updated_at),
+            "completed_at": str(job.completed_at or 0.0),
+            "planned_segments_count": str(planned),
+            "active_model_version": job.active_model_version or "",
+            "active_prompt_version": job.active_prompt_version or "",
+            "target_prompt_tab": job.target_prompt_tab or "",
+            "violations_found": str(job.violations_found),
+            "unverified_count": str(job.unverified_count),
+            "red_line_count": str(job.red_line_count),
+            "counts_split_v2": "1" if job.counts_split_v2 else "0",
+            "review_reviewed_count": str(job.review_reviewed_count),
+            "review_total_count": str(job.review_total_count),
+            "country_code": job.country_code or "",
+            "matched_country_folder": (job.matched_country_folder or "")[:80],
+            "error_message": (job.error_message or "")[:200],
+        }
+
+    @staticmethod
+    def summary_from_metadata(name: str, meta: Dict[str, Any]) -> Optional[AuditJob]:
+        """Detail-less `AuditJob` built from `items[].metadata` (None when the object predates M5 metadata)."""
+        if not isinstance(meta, dict) or not meta.get("state") or not meta.get("user_id"):
+            return None
+
+        def _f(key: str, default: float = 0.0) -> float:
+            raw = meta.get(key)
+            if raw is None or str(raw).strip() == "":
+                return default
+            try:
+                return float(raw)
+            except (TypeError, ValueError):
+                return default
+
+        def _i(key: str, default: int = 0) -> int:
+            raw = meta.get(key)
+            if raw is None or str(raw).strip() == "":
+                return default
+            try:
+                return int(float(raw))
+            except (TypeError, ValueError):
+                return default
+
+        job_id = posixpath_basename(name)[: -len(".json")] if name.endswith(".json") else posixpath_basename(name)
+        try:
+            summary = AuditJob(
+                job_id=job_id,
+                user_id=str(meta.get("user_id") or ""),
+                folder_id=str(meta.get("folder_id") or ""),
+                drive_url=str(meta.get("drive_url") or ""),
+                state=str(meta.get("state") or ""),
+                batch_id=str(meta.get("batch_id") or ""),
+                folder_name=str(meta.get("folder_name") or ""),
+                report_sheet_url=str(meta.get("report_sheet_url") or "") or None,
+                created_at=_f("created_at"),
+                updated_at=_f("updated_at"),
+                heartbeat_at=_f("updated_at"),
+                completed_at=_f("completed_at"),
+                active_model_version=str(meta.get("active_model_version") or ""),
+                active_prompt_version=str(meta.get("active_prompt_version") or ""),
+                target_prompt_tab=str(meta.get("target_prompt_tab") or ""),
+                violations_found=_i("violations_found"),
+                unverified_count=_i("unverified_count"),
+                red_line_count=_i("red_line_count"),
+                counts_split_v2=str(meta.get("counts_split_v2") or "0") == "1",
+                review_reviewed_count=_i("review_reviewed_count", -1),
+                review_total_count=_i("review_total_count", -1),
+                country_code=str(meta.get("country_code") or ""),
+                matched_country_folder=str(meta.get("matched_country_folder") or ""),
+                error_message=str(meta.get("error_message") or "") or None,
+            )
+        except Exception as exc:
+            logger.debug("Unusable job summary metadata on %s: %s", name, exc)
+            return None
+        summary._summary_planned_segments = _i("planned_segments_count", 0)
+        return summary
+
+    def _multipart_upload_sync(
+        self, job: AuditJob, *, if_generation_match: Optional[str] = None
+    ) -> tuple[int, Dict[str, Any]]:
+        """`uploadType=multipart` POST: part 1 = object resource incl. summary `metadata`, part 2 = job JSON.
+
+        Returns `(http_status, response_doc)`; HTTP errors are returned, not raised."""
+        import google.auth
+        import google.auth.transport.requests
+
+        obj_name = self._obj_name(job)
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_write"])
+        creds.refresh(google.auth.transport.requests.Request())
+        url = (
+            f"https://storage.googleapis.com/upload/storage/v1/b/"
+            f"{urllib.parse.quote(self._gcs_bucket, safe='')}/o?uploadType=multipart"
+        )
+        if if_generation_match is not None:
+            url += f"&ifGenerationMatch={urllib.parse.quote(str(if_generation_match), safe='')}"
+        boundary = f"cctv_{uuid.uuid4().hex}"
+        resource = {
+            "name": obj_name,
+            "contentType": "application/json",
+            "metadata": self.job_summary_metadata(job),
+        }
+        body = (
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+            f"{json.dumps(resource, ensure_ascii=False)}\r\n"
+            f"--{boundary}\r\nContent-Type: application/json\r\n\r\n"
+        ).encode("utf-8") + job.model_dump_json(indent=2).encode("utf-8") + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        req = urllib.request.Request(url, data=body, method="POST")
+        req.add_header("Authorization", f"Bearer {creds.token}")
+        req.add_header("Content-Type", f"multipart/related; boundary={boundary}")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode("utf-8") or "{}"
+                status = int(getattr(resp, "status", 200) or 200)
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), {}
+        try:
+            doc = json.loads(raw)
+        except Exception:
+            doc = {}
+        return status, doc if isinstance(doc, dict) else {}
+
     def _upload_gcs_sync(self, job: AuditJob) -> None:
-        obj_name = f"jobs/{_user_bucket_slug(job.user_id)}/{job.job_id}.json"
+        obj_name = self._obj_name(job)
         payload_str = job.model_dump_json(indent=2)
         if self._gcs_store is not None:
             self._gcs_store[obj_name] = payload_str
@@ -255,30 +525,14 @@ class UserScopedJobStore:
         if not self._should_sync_live_gcs():
             return
         try:
-            import json as _json
-            import google.auth
-            import google.auth.transport.requests
-
-            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_write"])
-            creds.refresh(google.auth.transport.requests.Request())
-            url = (
-                f"https://storage.googleapis.com/upload/storage/v1/b/"
-                f"{urllib.parse.quote(self._gcs_bucket, safe='')}/o"
-                f"?uploadType=media&name={urllib.parse.quote(obj_name, safe='')}"
-            )
-            data = payload_str.encode("utf-8")
-            req = urllib.request.Request(url, data=data, method="POST")
-            req.add_header("Authorization", f"Bearer {creds.token}")
-            req.add_header("Content-Type", "application/json")
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                try:
-                    uploaded_meta = _json.loads(resp.read().decode("utf-8"))
-                    if isinstance(uploaded_meta, dict):
-                        ver_token = self._blob_version_token(uploaded_meta)
-                        if ver_token:
-                            self._gcs_blob_versions[obj_name] = ver_token
-                except Exception:
-                    self._gcs_blob_versions.pop(obj_name, None)
+            status, uploaded_meta = self._multipart_upload_sync(job)
+            if status >= 400:
+                raise RuntimeError(f"HTTP {status}")
+            ver_token = self._blob_version_token(uploaded_meta)
+            if ver_token:
+                self._gcs_blob_versions[obj_name] = ver_token
+            else:
+                self._gcs_blob_versions.pop(obj_name, None)
         except Exception as exc:
             logger.warning("Non-fatal GCS job state mirror warning for %s: %s", job.job_id, exc)
 
@@ -292,18 +546,10 @@ class UserScopedJobStore:
 
         creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_only"])
         creds.refresh(google.auth.transport.requests.Request())
-        list_url = (
-            f"https://storage.googleapis.com/storage/v1/b/"
-            f"{urllib.parse.quote(self._gcs_bucket, safe='')}/o"
-            f"?prefix={urllib.parse.quote(prefix, safe='')}"
-        )
-        req = urllib.request.Request(list_url, method="GET")
-        req.add_header("Authorization", f"Bearer {creds.token}")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            listing = _json.loads(resp.read().decode("utf-8"))
+        items = self._list_gcs_items_sync(prefix, creds.token)
 
         to_download: List[tuple[str, str]] = []
-        for item in listing.get("items", []):
+        for item in items:
             name = item.get("name", "")
             if not name.endswith(".json"):
                 continue
@@ -353,6 +599,30 @@ class UserScopedJobStore:
             if ver_token:
                 self._gcs_blob_versions[name] = ver_token
 
+    def _list_gcs_items_sync(self, prefix: str, token: str) -> List[Dict[str, Any]]:
+        """All `objects.list` items under `prefix`, following `nextPageToken` (bounded by GCS_LIST_MAX_PAGES)."""
+        items: List[Dict[str, Any]] = []
+        page_token = ""
+        for _ in range(self.GCS_LIST_MAX_PAGES):
+            list_url = (
+                f"https://storage.googleapis.com/storage/v1/b/"
+                f"{urllib.parse.quote(self._gcs_bucket, safe='')}/o"
+                f"?prefix={urllib.parse.quote(prefix, safe='')}&maxResults=1000"
+            )
+            if page_token:
+                list_url += f"&pageToken={urllib.parse.quote(page_token, safe='')}"
+            req = urllib.request.Request(list_url, method="GET")
+            req.add_header("Authorization", f"Bearer {token}")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                listing = json.loads(resp.read().decode("utf-8") or "{}")
+            items.extend(listing.get("items", []) or [])
+            page_token = str(listing.get("nextPageToken") or "")
+            if not page_token:
+                break
+        else:
+            logger.warning("GCS listing of %s truncated after %d pages", prefix, self.GCS_LIST_MAX_PAGES)
+        return items
+
     def _sync_from_gcs_sync(self, user_id: str) -> None:
         prefix = f"jobs/{_user_bucket_slug(user_id)}/"
         bucket = self._by_user.setdefault(user_id.lower(), {})
@@ -397,10 +667,237 @@ class UserScopedJobStore:
             while len(user_bucket) > self.MAX_JOBS_PER_USER and terminal:
                 oldest = terminal.pop(0)
                 user_bucket.pop(oldest.job_id, None)
+                # Drop the cached blob version too: otherwise a later sync sees an "unchanged" version and
+                # never re-downloads the evicted job, making it vanish permanently from this process.
+                self._gcs_blob_versions.pop(self._obj_name(oldest), None)
         await asyncio.to_thread(self._write_local, updated)
         if self._gcs_store is not None or self._should_sync_live_gcs():
             await asyncio.to_thread(self._upload_gcs_sync, updated)
         return updated
+
+    # ------------------------------------------------------------------
+    # M5 (design §1.2.2): conditional-write primitives (fencing / CAS)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _local_generation_token(job: Optional[AuditJob]) -> Optional[str]:
+        """Generation token of the local / in-memory backends: the persisted `updated_at` (every write bumps it)."""
+        return None if job is None else repr(float(job.updated_at))
+
+    def _read_persisted_sync(self, user_id: str, job_id: str) -> tuple[Optional[AuditJob], Optional[str]]:
+        obj_name = f"jobs/{_user_bucket_slug(user_id)}/{job_id}.json"
+        if self._gcs_store is None and self._should_sync_live_gcs():
+            import google.auth
+            import google.auth.transport.requests
+
+            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_only"])
+            creds.refresh(google.auth.transport.requests.Request())
+            base = (
+                f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(self._gcs_bucket, safe='')}"
+                f"/o/{urllib.parse.quote(obj_name, safe='')}"
+            )
+            req = urllib.request.Request(base, method="GET")
+            req.add_header("Authorization", f"Bearer {creds.token}")
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    meta = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    return None, "0"
+                raise
+            gen = str(meta.get("generation") or "")
+            mreq = urllib.request.Request(f"{base}?alt=media&generation={urllib.parse.quote(gen, safe='')}", method="GET")
+            mreq.add_header("Authorization", f"Bearer {creds.token}")
+            with urllib.request.urlopen(mreq, timeout=10) as mresp:
+                loaded = AuditJob.model_validate_json(mresp.read().decode("utf-8"))
+            bucket = self._by_user.setdefault(loaded.user_id.lower(), {})
+            bucket[loaded.job_id] = loaded
+            ver_token = self._blob_version_token(meta)
+            if ver_token:
+                self._gcs_blob_versions[obj_name] = ver_token
+            return loaded, gen
+        loaded: Optional[AuditJob] = None
+        if self._gcs_store is not None and obj_name in self._gcs_store:
+            try:
+                loaded = AuditJob.model_validate_json(self._gcs_store[obj_name])
+            except Exception:
+                loaded = None
+        user_dir = self._local_user_dir(user_id)
+        if user_dir is not None:
+            path = user_dir / f"{job_id}.json"
+            if path.exists():
+                try:
+                    disk = AuditJob.model_validate_json(path.read_text(encoding="utf-8"))
+                    if loaded is None or disk.updated_at >= loaded.updated_at:
+                        loaded = disk
+                except Exception as exc:
+                    logger.warning("Corrupt job state file %s: %s", path, exc)
+        if loaded is None:
+            loaded = self._by_user.get(user_id.lower(), {}).get(job_id)
+        if loaded is not None:
+            self._by_user.setdefault(user_id.lower(), {})[job_id] = loaded
+        return loaded, self._local_generation_token(loaded)
+
+    async def get_with_generation(self, user_id: str, job_id: str) -> tuple[Optional[AuditJob], Optional[str]]:
+        """Fresh persisted read of one job plus its generation token for `save_cas` (None, None if missing)."""
+        if not user_id or not job_id:
+            return None, None
+        job, gen = await asyncio.to_thread(self._read_persisted_sync, user_id, job_id)
+        if job is None:
+            return None, None
+        return job, gen
+
+    def _save_cas_sync(
+        self, job: AuditJob, expected_generation: Optional[str], touch_heartbeat: bool
+    ) -> tuple[bool, Optional[AuditJob], Optional[str]]:
+        now = time.time()
+        updates: Dict[str, Any] = {"updated_at": max(now, float(job.updated_at) + 1e-6)}
+        if touch_heartbeat:
+            updates["heartbeat_at"] = now
+        if job.is_terminal and not job.completed_at:
+            updates["completed_at"] = now
+        elif not job.is_terminal and job.completed_at:
+            updates["completed_at"] = 0.0
+        updated = job.model_copy(update=updates)
+        obj_name = self._obj_name(updated)
+        if self._gcs_store is None and self._should_sync_live_gcs():
+            status, doc = self._multipart_upload_sync(updated, if_generation_match=expected_generation)
+            if status == 412:
+                return False, None, None
+            if status >= 400:
+                raise RuntimeError(f"GCS CAS upload of {obj_name} failed (HTTP {status})")
+            self._by_user.setdefault(updated.user_id.lower(), {})[updated.job_id] = updated
+            ver_token = self._blob_version_token(doc)
+            if ver_token:
+                self._gcs_blob_versions[obj_name] = ver_token
+            self._write_local(updated)
+            return True, updated, str(doc.get("generation") or "") or None
+        with self._cas_lock:
+            current, cur_gen = self._read_persisted_sync(updated.user_id, updated.job_id)
+            if expected_generation is not None:
+                if expected_generation == "0":
+                    if current is not None:
+                        return False, None, None
+                elif cur_gen != expected_generation:
+                    return False, None, None
+            self._by_user.setdefault(updated.user_id.lower(), {})[updated.job_id] = updated
+            self._write_local(updated)
+            if self._gcs_store is not None:
+                self._gcs_store[obj_name] = updated.model_dump_json(indent=2)
+            return True, updated, self._local_generation_token(updated)
+
+    async def save_cas(
+        self, job: AuditJob, *, expected_generation: Optional[str], touch_heartbeat: bool = False
+    ) -> tuple[bool, Optional[AuditJob], Optional[str]]:
+        """Conditional write: succeeds only if the persisted generation still equals `expected_generation`
+        (`"0"` = must not exist, `None` = unconditional). Returns `(ok, saved_job, new_generation)`.
+
+        Unlike `save()`, `heartbeat_at` is only refreshed with `touch_heartbeat=True` (the container's own
+        claim / intra-slice heartbeat): dispatchers, reconcilers and review counters never forge liveness."""
+        if not job.user_id:
+            raise ValueError("user_id (supervisor email) is required for tenant isolation")
+        return await asyncio.to_thread(self._save_cas_sync, job, expected_generation, touch_heartbeat)
+
+    # ------------------------------------------------------------------
+    # M5 (design §5.4.1): portal-home summary channel
+    # ------------------------------------------------------------------
+
+    def _list_all_job_summaries_sync(self, limit: int) -> List[AuditJob]:
+        if self._gcs_store is not None or not self._should_sync_live_gcs():
+            self._sync_all_jobs_sync()
+            merged = [j for b in self._by_user.values() for j in b.values()]
+        else:
+            import google.auth
+            import google.auth.transport.requests
+
+            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_only"])
+            creds.refresh(google.auth.transport.requests.Request())
+            items = self._list_gcs_items_sync("jobs/", creds.token)
+            legacy: List[Dict[str, Any]] = []
+            seen: set[tuple[str, str]] = set()
+            for item in items:
+                name = str(item.get("name") or "")
+                if not name.endswith(".json"):
+                    continue
+                ver_token = self._blob_version_token(item)
+                summary = self.summary_from_metadata(name, item.get("metadata") or {})
+                if summary is None:
+                    legacy.append(item)
+                    continue
+                seen.add((summary.user_id.lower(), summary.job_id))
+                if ver_token and self._summary_blob_versions.get(name) == ver_token:
+                    continue
+                self._summaries_by_user.setdefault(summary.user_id.lower(), {})[summary.job_id] = summary
+                if ver_token:
+                    self._summary_blob_versions[name] = ver_token
+            if legacy:
+                # Objects written before M5 carry no summary metadata: download ONLY those (unchanged versions
+                # skipped) into the summary channel -- `_by_user` / `_gcs_blob_versions` stay untouched.
+                for name, loaded in self._download_legacy_summaries_sync(legacy, creds.token):
+                    seen.add((loaded.user_id.lower(), loaded.job_id))
+                    self._summaries_by_user.setdefault(loaded.user_id.lower(), {})[loaded.job_id] = loaded
+                for item in legacy:
+                    nm = str(item.get("name") or "")
+                    cached = self._summary_legacy_index.get(nm)
+                    if cached is not None:
+                        seen.add(cached)
+            merged = [
+                j for uid, b in self._summaries_by_user.items() for jid, j in b.items() if (uid, jid) in seen
+            ]
+        merged.sort(key=lambda j: (j.created_at, j.updated_at), reverse=True)
+        return merged[:limit]
+
+    def _download_legacy_summaries_sync(
+        self, items: List[Dict[str, Any]], token: str
+    ) -> List[tuple[str, AuditJob]]:
+        bucket_quoted = urllib.parse.quote(self._gcs_bucket, safe="")
+        todo: List[tuple[str, str]] = []
+        for item in items:
+            name = str(item.get("name") or "")
+            ver = self._blob_version_token(item)
+            if ver and self._summary_blob_versions.get(name) == ver:
+                continue
+            todo.append((name, ver))
+
+        def _fetch(pair: tuple[str, str]) -> Optional[tuple[str, str, AuditJob]]:
+            name, ver = pair
+            req = urllib.request.Request(
+                f"https://storage.googleapis.com/storage/v1/b/{bucket_quoted}/o/{urllib.parse.quote(name, safe='')}?alt=media",
+                method="GET",
+            )
+            req.add_header("Authorization", f"Bearer {token}")
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return name, ver, AuditJob.model_validate_json(resp.read().decode("utf-8"))
+            except Exception as exc:
+                logger.warning("Skipping unreadable legacy job blob %s: %s", name, exc)
+                return None
+
+        if not todo:
+            return []
+        if len(todo) == 1:
+            fetched = [_fetch(todo[0])]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(8, len(todo))) as pool:
+                fetched = list(pool.map(_fetch, todo))
+        out: List[tuple[str, AuditJob]] = []
+        for res in fetched:
+            if res is None:
+                continue
+            name, ver, loaded = res
+            if ver:
+                self._summary_blob_versions[name] = ver
+            self._summary_legacy_index[name] = (loaded.user_id.lower(), loaded.job_id)
+            out.append((name, loaded))
+        return out
+
+    async def list_all_job_summaries(self, limit: int = 2500) -> List[AuditJob]:
+        """Newest-first job summaries for the portal home (live GCS: built from `objects.list` metadata only,
+        zero per-job downloads). Summaries never enter `_by_user` / `_gcs_blob_versions`, so `get()` and
+        `save_cas()` always operate on the complete JSON (checkpoints, preflight report)."""
+        return await asyncio.to_thread(self._list_all_job_summaries_sync, int(limit))
 
     async def get(self, user_id: str, job_id: str) -> Optional[AuditJob]:
         """Strictly scoped by `user_id` — supervisor A can never query supervisor B's job."""
@@ -466,6 +963,7 @@ class UserScopedJobStore:
         return ready_jobs[0]
 
     async def list_for_user(self, user_id: str, limit: int = 10) -> List[AuditJob]:
+        """Newest-updated jobs of one tenant (one sync; the 60-store workbench calls it with limit=2500)."""
         await asyncio.to_thread(self._sync_from_local, user_id)
         user_jobs = list(self._by_user.get(user_id.lower(), {}).values())
         user_jobs.sort(key=lambda j: j.updated_at, reverse=True)
@@ -554,6 +1052,9 @@ class UserScopedJobStore:
                 if job.resume_count >= max_auto_resumes:
                     continue
                 if job.needs_operator_fix:
+                    continue
+                if job.state == JobState.QUEUED:
+                    # Waiting for a scheduled concurrency slot: owned by the scheduled-batch reconciler only.
                     continue
                 is_stale_running = (
                     job.state == JobState.RUNNING

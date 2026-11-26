@@ -18,8 +18,8 @@ side by side (local path or ``gs://``):
   - ``stable_baseline_items``: item IDs that must stay at 1.0 (the ``regressed_stable_items``
     guardrail). Also settable per item with ``"stable_baseline": true`` in the golden. Neither ->
     the guardrail reports ``not_configured`` (never a silent pass/fail).
-  - ``item_overrides``: ``{item_id: {"sop_category": ..., "temporal_mode": ...}}`` for frozen golden
-    files that cannot be edited without changing their hash.
+  - ``item_overrides``: ``{item_id: {"sop_category": ..., "temporal_mode": ..., "retired_by": ...}}`` for
+    frozen golden files that cannot be edited without changing their hash.
 
 ``golden_version`` = ``<stem>@<sha256[:10]>`` over the *scoring ruler* only (scheme ``ruler-v2``): the
 golden lines minus provenance fields, plus the ruler part of the manifest (clip universe per folder,
@@ -75,6 +75,10 @@ VERSION_SCHEME = "ruler-v2"
 PROVENANCE_ITEM_FIELDS = frozenset({"source_sheet_id", "source_sha256", "outlet_no"})
 RULER_OVERRIDE_KEYS = (
     "sop_category", "temporal_mode", "stable_baseline", "dwell_sec", "window_before_sec", "window_after_sec",
+    # Non-empty -> the item left the active SOP scope after a customer rule change (e.g. a manifest value
+    # "RETIRED_BY_<REQ>"); eval/score_run.py drops it from the recall denominators but keeps its clips in
+    # alert density and reports it side by side as the raw (pre-retirement) score.
+    "retired_by",
 )
 
 

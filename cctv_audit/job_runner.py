@@ -79,6 +79,14 @@ async def run_job_async(
     if finished is None:
         logger.error("Scheduled store job %s (user=%s) could not be loaded", job_id, user_id)
         return 1
+    if getattr(engine, "last_store_job_fenced_exit", False):
+        # M5 fencing: stale CCTV_DISPATCH_TOKEN, a live owner execution, or an already terminal job. Nothing
+        # ran here, so exit 0 -- a non-zero exit would only make Cloud Run start a pointless retry attempt.
+        logger.info(
+            "Scheduled store job %s: fenced exit (state=%s); no work done in this execution",
+            finished.job_id, finished.state.value,
+        )
+        return 0
     if finished.state == JobState.DONE:
         logger.info(
             "Scheduled store job %s completed: violations=%d, tokens=%d, sheet=%s",

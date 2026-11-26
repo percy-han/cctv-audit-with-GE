@@ -56,7 +56,7 @@ variable "vertex_model_location" {
 }
 
 # ---- Name overrides. Empty = derived from name_prefix. Only for adopting names that existed before
-# ---- name_prefix did (see study-project-496907.tfvars); new stacks leave them empty.
+# ---- name_prefix did (legacy environments only); new stacks leave them empty.
 
 variable "artifact_repository_id" {
   description = "Image repository ID (created by bootstrap/; must equal its artifact_repository_id). Empty = <name_prefix>-images."
@@ -319,6 +319,17 @@ variable "portal_quick_links" {
   }
 }
 
+variable "scheduled_max_concurrent_stores_total" {
+  description = "Deployment-wide cap on concurrently running scheduled store Cloud Run Job executions across all Tab2 rules (MAX_CONCURRENT_SCHEDULED_STORES)."
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.scheduled_max_concurrent_stores_total >= 1 && var.scheduled_max_concurrent_stores_total <= 100
+    error_message = "scheduled_max_concurrent_stores_total must be between 1 and 100."
+  }
+}
+
 variable "portal_allowed_members" {
   description = <<-EOT
     Principals allowed through IAP to the portal (roles/iap.httpsResourceAccessor on <p>-portal),
@@ -344,6 +355,9 @@ locals {
   # Scopes the Workspace super admin authorises for the runtime SA's OAuth client ID
   # (must stay identical to cctv_audit/gcp.py::_WORKSPACE_SCOPES + _CHAT_MENTION_SCOPES).
   workspace_dwd_scopes = "https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/spreadsheets,https://www.googleapis.com/auth/userinfo.profile"
+
+  # Single source of truth for the Worker Job task retry budget (also injected as CCTV_JOB_MAX_RETRIES).
+  worker_job_max_retries = 1
 
   # Every per-stack name, derived from var.name_prefix (overrides only where old names are adopted).
   # The worker SA and the image repository are created by bootstrap/ with the same derivation.
@@ -663,6 +677,10 @@ resource "google_cloud_run_v2_service" "cctv_audit_worker" {
         value = local.worker_job_name
       }
       env {
+        name  = "MAX_CONCURRENT_SCHEDULED_STORES"
+        value = tostring(var.scheduled_max_concurrent_stores_total)
+      }
+      env {
         name  = "AGENT_DISPLAY_NAME"
         value = local.ge_agent_display_name
       }
@@ -762,7 +780,7 @@ resource "google_cloud_run_v2_job" "cctv_audit_job_worker" {
     template {
       service_account = data.google_service_account.audit_worker_sa.email
       timeout         = "86400s"
-      max_retries     = 1
+      max_retries     = local.worker_job_max_retries
 
       containers {
         image   = var.container_image
@@ -804,8 +822,20 @@ resource "google_cloud_run_v2_job" "cctv_audit_job_worker" {
           value = "https://${local.worker_service_name}-${data.google_project.current.number}.${var.region}.run.app"
         }
         env {
+          name  = "CLOUD_RUN_JOB_NAME"
+          value = local.worker_job_name
+        }
+        env {
           name  = "AGENT_DISPLAY_NAME"
           value = local.ge_agent_display_name
+        }
+        env {
+          name  = "CCTV_JOB_MAX_RETRIES"
+          value = tostring(local.worker_job_max_retries)
+        }
+        env {
+          name  = "MAX_CONCURRENT_SCHEDULED_STORES"
+          value = tostring(var.scheduled_max_concurrent_stores_total)
         }
         env {
           name  = "ENABLE_BACKGROUND_WATCHDOG"
@@ -1121,6 +1151,8 @@ resource "google_cloud_scheduler_job" "cctv_audit_scheduled_tick" {
   schedule    = "*/15 * * * *"
   time_zone   = var.scheduler_time_zone
   region      = var.region
+
+  attempt_deadline = "600s"
 
   http_target {
     http_method = "POST"

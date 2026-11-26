@@ -1,7 +1,7 @@
 # Read-only check / one-time config-tab setup of the customer's golden label Sheet (eval/golden_sheet.py),
 # run as the stack's worker SA so it uses exactly the Workspace identity the eval runs use (keyless DWD).
 # Every operator input is a separate, validated substitution; nothing is passed to bash unquoted.
-# Usage from `03_implementation/03_iac_and_code/` (P=project, R=region):
+# Usage from the repository root (P=project, R=region):
 #   WORKER_SA=<main.tf output worker_service_account_email>; BUCKET=<main.tf output staging_bucket_name>
 #   IMG=$(gcloud run services describe <name_prefix>-worker --project=$P --region=$R \
 #     --format='value(spec.template.spec.containers[0].image)')

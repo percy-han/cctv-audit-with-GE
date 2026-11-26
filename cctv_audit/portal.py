@@ -28,17 +28,19 @@ from pathlib import Path
 import re
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .agentic_auditor import Status
+from .agentic_auditor import AGGREGATED_ITEM_MARKERS, Status
 from .config import config
 from .gcs_gateway import (
     build_gcs_console_folder_url,
     build_incident_composite_key,
     build_source_video_url,
     is_gcs_target,
+    normalise_sheet_audit_id,
 )
-from .jobs import AuditJob
+from .gcp import _sheet_cell_to_str
+from .jobs import AuditJob, UserScopedJobStore
 from .portal_auth import (
     DriveAccessChecker,
     denied_message,
@@ -190,6 +192,28 @@ def verify_portal_signature(
     if not hmac.compare_digest(expected, cleaned_sig):
         return False, "Access signature verification failed (HMAC mismatch). / 访问签名校验未通过（HMAC 签名不匹配）。"
     return True, ""
+
+
+def _verify_portal_access(
+    *,
+    job_id: str = "",
+    user_id: str = "",
+    batch_id: str = "",
+    exp: int = 0,
+    sig: str = "",
+    viewer_email: str = "",
+) -> Tuple[bool, str]:
+    """HMAC link check, except for IAP-verified viewers opening the portal without a signed link.
+
+    In `PORTAL_MODE=iap` the caller is authenticated by IAP (`viewer_email`) and every store view / review
+    is additionally gated by the per-store Google Drive check, so an unsigned `?job=&user=` URL is allowed.
+    A signature that IS supplied is still verified (tampered / expired links stay rejected).
+    """
+    if viewer_email and not sig and not exp:
+        if not batch_id and not job_id:
+            return False, "Missing job or batch identifier. / 缺少任务标识（job 或 batch 参数）。"
+        return True, ""
+    return verify_portal_signature(job_id=job_id, user_id=user_id, batch_id=batch_id, exp=exp, sig=sig)
 
 
 def build_portal_url(
@@ -368,8 +392,8 @@ _DEFAULT_DOC_REF_BY_PREFIX: Dict[str, str] = {
 }
 
 _CLEAN_SUBTITLE_BY_RULE: Dict[str, str] = {
-    "A1": "Mandatory Handwashing Triggers (5-Min Tracking Window)",
-    "A2": "Touching Food/Utensils or Donning Gloves After Contamination Without Handwashing",
+    "A1": "High-Risk Cross-Contamination Handwashing Triggers (9-Item List)",
+    "A2": "Post-Contamination Unwashed Resumption or Direct Gloving (Red Line)",
     "A3": "Standard 5-Step Handwashing Sequence (Wet -> Soap -> Scrub >=20s -> Rinse -> Paper Towel Dry)",
     "A4": "Disposable Glove Wearing & Immediate Replacement After Contamination",
     "A5": "Scheduled Every-2-Hour On-Duty Handwashing Compliance",
@@ -382,8 +406,8 @@ _CLEAN_SUBTITLE_BY_RULE: Dict[str, str] = {
     "B5": "Ice Scoop Dedicated Holder Storage & Sanitary Ice Scooping",
     "C1": "Zero-Tolerance Cross-Contamination Red Line (Dedicated Sinks / No Bare-Hand Contact / Cup Interior)",
     "C2": "Single-Use Customer Cups & Single-Label Compliance",
-    "C3": "Zero-Tolerance On-Duty Misconduct (No Smoking / Gaming / Sleeping / Eating in Prep Area)",
-    "C4": "Staff Grooming (Hairnet/Cap/Mask/Apron), Personal Items & No Personal Phone in Prep Area",
+    "C3": "Zero-Tolerance On-Duty Misconduct (No Smoking / Gaming / Sleeping / Eating / Filming in Front of Customers)",
+    "C4": "Staff Grooming (Mask/Apron/Accessories), Personal Items & No Front-Bar Phone While Attending Customers",
     "C5": "Step-On Trash Bin Lid Closure & Floor Hygiene (No Overflow or Standing Water >15 Min)",
     "C6": "Automated Tea Maker, Steamer, Blender & Chiller Door Operation & Maintenance",
     "C7": "Customer Service Etiquette (Greeting Within 10s, Two-Handed Handover, Receipt Check & Sealing)",
@@ -395,8 +419,8 @@ _CLEAN_SUBTITLE_BY_RULE: Dict[str, str] = {
 }
 
 _CLEAN_SUBTITLE_ZH_BY_RULE: Dict[str, str] = {
-    "A1": "强制洗手触发场景（5 分钟追踪监视窗）",
-    "A2": "污染后未洗手直接戴手套或接触食品器具（三要素红线）",
+    "A1": "9 项高风险交叉污染洗手触发源（外侧垃圾抽屉把手及 ≤3s 看不清豁免）",
+    "A2": "9 项高风险污染后零洗手直接戴手套或接触食品器具（红线）",
     "A3": "标准五步洗手流程与首尾动作核对（湿手→皂液→搓洗≥20s→冲净→纸巾擦干）",
     "A4": "一次性手套佩戴与污染后立即更换规范",
     "A5": "在岗每 2 小时周期性洗手规范",
@@ -409,8 +433,8 @@ _CLEAN_SUBTITLE_ZH_BY_RULE: Dict[str, str] = {
     "B5": "冰铲专用收纳盒存放与规范取冰（严禁冰铲留置冰仓或平放台面）",
     "C1": "零容忍交叉污染红线扫描（专槽专用/禁徒手抓冰果/禁碰客用杯内壁）",
     "C2": "客用杯具一次性使用与单张标签规范",
-    "C3": "在岗零容忍不当行为（禁吸烟/玩牌/睡觉/备餐区饮食/冷落顾客）",
-    "C4": "员工仪容着装（发网/帽/口罩/围裙）、个人物品存放与严禁在岗使用私人手机",
+    "C3": "在岗零容忍不当行为（禁吸烟/玩牌/睡觉/备餐区饮食/顾客面前拍非工作视频/冷落顾客）",
+    "C4": "员工仪容着装（口罩/围裙/禁饰品）、个人物品存放与严禁前台接待顾客时使用私人手机",
     "C5": "脚踏垃圾桶闭合与地面卫生（严禁溢满或积水超 15 分钟）",
     "C6": "自动泡茶机、蒸汽机、混合机与冷藏门操作维护规范",
     "C7": "顾客服务礼仪（10 秒内主动迎宾、双手递交、核对小票与出品密封）",
@@ -422,8 +446,8 @@ _CLEAN_SUBTITLE_ZH_BY_RULE: Dict[str, str] = {
 }
 
 _DEFAULT_PASS_EN_BY_RULE: Dict[str, str] = {
-    "A1": "Within 5 minutes of touching hair/face/mask/phone/trash bin/cleaning tools, staff must complete the full 5-step handwashing procedure at the dedicated hand sink.",
-    "A2": "After any contamination trigger, staff must wash hands at the handwashing sink before putting on new gloves or touching any food-contact utensils.",
+    "A1": "Within 5 minutes of any of the 9 high-risk contamination triggers, staff wash hands at a physical sink before gloving or touching utensils (exterior trash-drawer handle and <=3s uncertain touches are exempt).",
+    "A2": "After any A1 9-item high-risk trigger, staff perform running-water handwashing at a physical sink before putting on fresh gloves or touching food-contact utensils.",
     "A3": "Follow all 5 handwashing steps in order: wet hands with running water -> apply soap -> scrub foam across palms/backs/fingers/thumbs/wrists for >=20s -> rinse thoroughly -> dry with single-use paper towel.",
     "A4": "Wear disposable gloves throughout ready-to-eat food/ice handling and replace immediately after handwashing or any contamination.",
     "A5": "All on-duty staff complete scheduled handwashing at least once every 2 hours.",
@@ -436,8 +460,8 @@ _DEFAULT_PASS_EN_BY_RULE: Dict[str, str] = {
     "B5": "Retrieve ice scoop from the covered dedicated holder, wear disposable gloves while scooping ice, and return the scoop to the holder immediately after use.",
     "C1": "Strictly separate handwashing, food-prep, and mop sinks; never touch ice/fruit with bare hands or touch the inner wall/rim of customer cups.",
     "C2": "Use each customer cup once only, apply a single order label cleanly, and never place receipts or pens inside food containers.",
-    "C3": "Maintain professional conduct in prep and service areas; no smoking, gaming, sleeping, eating/drinking in prep zones, or ignoring customers.",
-    "C4": "Wear hairnet, cap, mask covering nose and mouth, and clean apron properly (hang removed aprons in designated area); never use personal phones in prep/bar areas.",
+    "C3": "Maintain professional conduct; no smoking, card playing, sleeping, eating/drinking in prep zones, filming personal/non-work videos in front of customers at the front bar, or ignoring customers.",
+    "C4": "Wear mask covering nose and mouth, gloves, and clean apron properly (hang removed aprons and store personal belongings in designated area); never use a personal mobile phone at the Front Bar while attending a customer.",
     "C5": "Keep step-on trash bin lids closed, tie temporary trash bags, and clear any floor spills or overflow within 15 minutes.",
     "C6": "Wipe automated tea maker nozzles/latches with dedicated towel before and after brewing, purge steam wands, and close chiller doors promptly.",
     "C7": "Greet arriving customers within 10 seconds, verify receipts, seal drinks properly, and hand over orders with both hands.",
@@ -449,8 +473,8 @@ _DEFAULT_PASS_EN_BY_RULE: Dict[str, str] = {
 }
 
 _DEFAULT_FAIL_EN_BY_RULE: Dict[str, str] = {
-    "A1": "Failing to wash hands within 5 minutes after touching hair/face/mask/phone/trash bin/cleaning tools, or resuming prep without handwashing.",
-    "A2": "Putting on gloves or touching food/utensils directly after a contamination event without first completing handwashing (Red Line).",
+    "A1": "Unpaired 9-item high-risk contamination trigger retained for supervisor review when not merged into an A2 unwashed-resumption Red Line.",
+    "A2": "Directly putting on/replacing gloves or touching food-contact utensils with zero sink handwashing after any A1 9-item trigger, or wiping face then hands with the same paper towel before gloving/resuming prep (Red Line).",
     "A3": "Skipping wet-hands step (dry soap application), scrubbing foam for <20s, washing with gloves on, or drying hands on apron/clothes.",
     "A4": "Handling ready-to-eat ingredients without gloves, reusing contaminated gloves, or failing to change gloves after touching non-food surfaces.",
     "A5": "No scheduled handwashing observed for on-duty staff across a 2-hour continuous window.",
@@ -463,8 +487,8 @@ _DEFAULT_FAIL_EN_BY_RULE: Dict[str, str] = {
     "B5": "Leaving the ice scoop buried in the ice bin, laying it flat on top of the machine/counter, or scooping ice without gloves.",
     "C1": "Washing mops/cleaning tools or hands in food/utensil sinks, grabbing ice/garnishes with bare hands, or fingers touching the inside of customer cups.",
     "C2": "Reusing customer cups, stacking wet cups improperly, or placing receipts/pens inside cups or food containers.",
-    "C3": "Smoking, playing cards/games, sleeping, eating/drinking in the bar/prep zone, or leaving customers unattended.",
-    "C4": "Missing hairnet/cap, mask pulled below nose/chin, apron placed on food counter/equipment, or using a personal mobile phone in the work zone.",
+    "C3": "Smoking/vaping, playing cards, sleeping, eating/drinking in prep zones, filming personal/non-work videos in front of customers at the front bar, or leaving customers unattended.",
+    "C4": "Wearing prohibited jewelry/decorative hair clips, pulled-down/missing mask, removed apron or personal belongings left outside designated storage, leaning on counter, or using a personal mobile phone at the Front Bar while attending a customer.",
     "C5": "Trash bin lid left open, overflowing waste, or standing water on the floor for more than 15 minutes.",
     "C6": "Failing to wipe tea maker outlet/latch, leaving chiller/freezer doors ajar, or improper blender/steamer sanitation.",
     "C7": "Ignoring customers for >10 seconds at the front counter, single-handed drink handover, or unsealed packaging.",
@@ -476,8 +500,8 @@ _DEFAULT_FAIL_EN_BY_RULE: Dict[str, str] = {
 }
 
 _DEFAULT_RECTIFICATION_BY_RULE: Dict[str, str] = {
-    "A1": "[48h Rectification] Retrain involved staff on mandatory handwashing triggers (must complete 5-step handwashing within 5 minutes after touching hair/face/mask/phone/trash bin/cleaning tools).",
-    "A2": "[48h Red-Line Rectification] Strictly prohibit putting on gloves or touching food utensils after contamination without washing hands; store manager must supervise and sign off on 'Contamination Trigger -> 5-Step Handwash -> New Gloves'.",
+    "A1": "Retrain involved staff on the 9 high-risk contamination handwashing triggers (wash hands at a sink within 5 minutes after floor, trash bin/bag/drawer-interior, cleaning-tool, nose-inhaler, sneezing, or >3s nose/ear/hair/whole-face contact).",
+    "A2": "[48h Red-Line Rectification] Strictly prohibit putting on gloves or touching food utensils with zero sink handwashing after any 9-item high-risk contamination (or reusing a face-wiped paper towel on hands); store manager must supervise and sign off on 'Contamination Trigger -> Sink Handwash -> Fresh Gloves'.",
     "A3": "Require involved staff to strictly follow the 5-step handwashing procedure (wet hands -> apply soap -> scrub foam >=20s -> rinse -> dry with paper towel); never wash with gloves on or apply soap to dry hands.",
     "A4": "Require staff to wear disposable gloves throughout ready-to-eat food handling and replace with new gloves immediately after handwashing or contamination.",
     "A5": "Enforce the store's 2-hour scheduled handwashing reminder mechanism for all on-duty staff.",
@@ -491,7 +515,7 @@ _DEFAULT_RECTIFICATION_BY_RULE: Dict[str, str] = {
     "C1": "[48h Red-Line Rectification] Immediately eliminate cross-contamination hazards; strictly prohibit washing mops/cleaning tools in food sinks or touching ready-to-eat ingredients with bare hands.",
     "C2": "[48h Red-Line Rectification] Strictly prohibit reusing beverage cups or placing receipts/pens inside food containers.",
     "C3": "[48h Red-Line Rectification] Conduct formal disciplinary review with involved staff and eliminate on-duty misconduct in work areas.",
-    "C4": "Ensure all staff properly wear hairnets, caps, masks, and clean aprons (hang removed aprons in the designated storage area); reiterate the zero-tolerance ban on personal mobile phones in kitchen/bar areas.",
+    "C4": "Ensure all staff wear masks covering nose & mouth, avoid prohibited jewelry/accessories, store removed aprons and personal belongings in the designated area, and strictly prohibit personal mobile phone use at the Front Bar while attending customers.",
     "C5": "Clear trash bins and floor standing water promptly; keep step-on trash bin lids closed and temporary trash bags tied.",
     "C6": "Strictly follow SOP to wipe automated tea maker hot water outlets and latches with a dedicated towel before and after brewing, and keep chiller doors tightly closed.",
     "C7": "Strengthen front-bar greeting awareness: greet arriving customers within 10 seconds and hand over beverages with both hands.",
@@ -503,8 +527,8 @@ _DEFAULT_RECTIFICATION_BY_RULE: Dict[str, str] = {
 }
 
 _DEFAULT_RECTIFICATION_ZH_BY_RULE: Dict[str, str] = {
-    "A1": "【48h 整改】组织涉事员工复训强制洗手触发场景（触碰头面部/口罩/手机/垃圾桶/清洁工具后 5 分钟内必须完成五步洗手）。",
-    "A2": "【48h 红线整改】严禁污染后未洗手直接戴手套或接触食品接触器具；店长现场督导考核「污染触发→五步洗手→换新手套」全流程。",
+    "A1": "组织涉事员工复训 9 项高风险交叉污染洗手触发标准（触碰地面、垃圾桶/袋/抽屉内部、清洁工具、鼻吸剂、打喷嚏或连续 >3 秒摸鼻/耳/发/整脸后须去水槽洗手）。",
+    "A2": "【48h 红线整改】严禁 9 项高风险污染后零洗手直接戴手套或接触食品器具（或同纸先擦脸再擦手）；店长现场督导考核「高危污染触发→水槽流水洗手→换新手套」闭环。",
     "A3": "要求涉事员工严格执行标准五步洗手（先流水湿手→取皂液→纯泡沫对搓满 20 秒→冲净→抽取擦手纸彻底擦干），严禁戴手套冲水假洗手或干手按皂液。",
     "A4": "要求员工接触食品或即食原料全程规范佩戴一次性手套，洗手后及手套污染后立即更换新手套。",
     "A5": "落实门店在岗每 2 小时定时洗手提醒机制。",
@@ -518,7 +542,7 @@ _DEFAULT_RECTIFICATION_ZH_BY_RULE: Dict[str, str] = {
     "C1": "【48h 红线整改】立即消除交叉污染隐患，严禁在食品水槽清洗拖把/清洁工具或徒手接触即食原料。",
     "C2": "【48h 红线整改】严禁重复使用饮品杯或将收银小票、笔放入食品容器。",
     "C3": "【48h 红线整改】严肃约谈涉事员工，杜绝工作区不当行为。",
-    "C4": "督促全员规范佩戴发网、工作帽、口罩与洁净围裙（脱下围裙须挂入指定存放区）；重申后厨与吧台严禁使用私人手机红线。",
+    "C4": "督促全员规范佩戴口罩、禁戴违规饰品、将脱下围裙及个人物品放入指定存放区；重申前台点单区接待顾客时严禁使用私人手机红线。",
     "C5": "及时清理垃圾桶与地面积水，保持脚踏垃圾桶盖闭合、临时垃圾袋扎口。",
     "C6": "严格按 SOP 在自动泡茶机冲泡前后用专用毛巾擦拭热水口与卡扣，随手关严冷藏门。",
     "C7": "加强前吧台迎宾意识，顾客到店 10 秒内主动招呼并双手递交。",
@@ -532,6 +556,46 @@ _DEFAULT_RECTIFICATION_ZH_BY_RULE: Dict[str, str] = {
 
 def _has_cjk(text: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
+
+
+# Whole-word jewelry / attire tokens for the C4 grooming sub-clause title (never bare substrings, so
+# "during"/"wearing" never look like "ring" and `ShortHair` staff IDs never look like a head covering).
+_C4_ACCESSORY_ATTIRE_EN_RE = re.compile(
+    r"(?i)\b(?:watch(?:es)?|rings?|earrings?|jewel(?:le)?ry|bracelets?|necklaces?|ear\s*studs?|studs?|"
+    r"false\s+(?:finger)?nails?|fingernails?|decorative\s+hair\s+clips?|hair\s+clips?|shorts|open-toed)\b"
+)
+_C4_ACCESSORY_ATTIRE_ZH_TOKENS: Tuple[str, ...] = (
+    "手表", "戒指", "首饰", "手链", "手镯", "项链", "耳环", "耳钉", "美甲", "假指甲", "发夹", "短裤", "露趾",
+)
+# Parenthesised person/attire traits (`Staff_A (wearing black apron)`) never name a C4 sub-clause.
+_PAREN_TRAIT_RE = re.compile(r"[(（][^()（）]*[)）]")
+
+_REDLINE_RECT_PREFIX_EN_RE = re.compile(r"^\s*\[48h(?:\s+Red-Line)?\s+Rectification\]\s*", re.IGNORECASE)
+_REDLINE_RECT_PREFIX_ZH_RE = re.compile(r"^\s*【48h\s*(?:红线)?整改】\s*")
+_STANDARD_RECT_PREFIX_EN = "[Standard Deviation Coaching] "
+_STANDARD_RECT_PREFIX_ZH = "【一般偏差纠偏】"
+
+
+def format_rectification_for_severity(text: str, severity: str, is_zh: bool = False) -> str:
+    """Renders a rectification note consistently with the finding's ACTUAL severity (design §2.1.5, F-08).
+
+    RED_LINE findings keep the static `[48h Red-Line Rectification]` / `【48h 红线整改】` prefix. Any other
+    severity (e.g. an unpaired `A1` kept as NORMAL, `A4`, or a downgraded `C1`) has the 48h prefix stripped
+    and replaced with the standard-deviation coaching prefix, so a NORMAL card or 48h notice is never
+    rendered as a red line. Text without a 48h prefix is returned trimmed and otherwise unchanged; the
+    function is idempotent.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return raw
+    if (severity or "").strip().upper() == "RED_LINE":
+        return raw
+    prefix_re = _REDLINE_RECT_PREFIX_ZH_RE if is_zh else _REDLINE_RECT_PREFIX_EN_RE
+    standard_prefix = _STANDARD_RECT_PREFIX_ZH if is_zh else _STANDARD_RECT_PREFIX_EN
+    stripped = prefix_re.sub("", raw).strip()
+    if stripped == raw:
+        return raw
+    return f"{standard_prefix}{stripped}"
 
 
 def _build_bilingual_sop_entry(
@@ -581,11 +645,11 @@ def _build_bilingual_sop_entry(
     )
     rect_en = _DEFAULT_RECTIFICATION_BY_RULE.get(
         rid,
-        "Store manager must review the 20s evidence clip with on-duty staff and reinforce compliance in the morning briefing.",
+        "Store manager must review the evidence clip with on-duty staff and reinforce compliance in the morning briefing.",
     )
     rect_zh = _DEFAULT_RECTIFICATION_ZH_BY_RULE.get(
         rid,
-        "请店长对照 20 秒证据视频组织当班员工复盘纠偏，并在晨会宣导。",
+        "请店长对照证据视频片段组织当班员工复盘纠偏，并在晨会宣导。",
     )
     return {
         "rule_id": rid,
@@ -733,6 +797,249 @@ _MMSS_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b")
 _OSD_CLOCK_RE = re.compile(r"\b(\d{2}:\d{2}:\d{2})\b")
 _DRIVE_FILE_ID_RE = re.compile(r"/file/d/([a-zA-Z0-9_-]{10,})")
 
+# ---------------------------------------------------------------------------
+# Tab1 Col H readable anchor line (design §1.3 / §3.5 — `R13-L-08`).
+# `build_tab1_col_h_description` (writer, used by `WorkspaceReporter.build_tab1_rows` and the running-job
+# fallback) and `split_tab1_col_h_description` (reader, used by `_build_findings_and_ledger_from_rows`)
+# are co-located so the serialized format and its parser never drift apart.
+# ---------------------------------------------------------------------------
+_ANCHOR_PIN = "📍"
+_ANCHOR_LINE_RE = re.compile(r"(?:\r?\n)?[ \t]*📍[^\n]*\s*$")
+_ANCHOR_CLIP_RE = re.compile(
+    r"^📍\s*Clip\s+(?P<act>\d{1,3}:\d{2})(?:\s*->\s*(?P<conf>\d{1,3}:\d{2}))?\s*\((?P<inner>.*)\)\s*$"
+)
+_ANCHOR_SOURCE_INNER_RE = re.compile(
+    r"^Source\s+(?P<src_act>\d{1,3}:\d{2})(?:\s*->\s*(?P<src_conf>\d{1,3}:\d{2}))?\s*·\s*(?P<dur>\d+(?:\.\d+)?)s"
+    r"(?P<cap>\s+cap)?(?:;\s*confirm\s*@Source\s+(?P<cap_conf>\d{1,3}:\d{2}))?"
+    r"(?:;\s*Prior\s+(?P<fb_prior>.+?)\s+@(?P<fb_prior_ts>\d{1,3}:\d{2}))?\s*$"
+)
+_ANCHOR_STITCH_INNER_RE = re.compile(
+    r"^Prior\s+(?P<prior>.+?)\s+@(?P<prior_ts>\d{1,3}:\d{2})\s*->\s*Curr\s+@(?P<curr_ts>\d{1,3}:\d{2})"
+    r"\s*·\s*(?P<dur>\d+(?:\.\d+)?)s\s+stitched\s*$"
+)
+_ANCHOR_FULL_RE = re.compile(
+    r"^📍\s*Full 5m Source Video\s*\(Action\s*@(?P<act>\d{1,3}:\d{2})(?:;\s*clip fallback:\s*(?P<reason>[^)]*))?\)\s*$"
+)
+_UNVERIFIED_LINE_RE = re.compile(
+    r"(?:\r?\n)?[ \t]*Observed:\s*(?P<obs>.*?)\s*\|\s*To verify:\s*(?P<miss>[^\n]*?)\s*$"
+)
+# M4 (design §4.3, R13-M-07): country review hint for an untagged row mentioning an exempt item.
+_COUNTRY_HINT_PREFIX = "🌏 Country review:"
+_COUNTRY_HINT_LINE_RE = re.compile(r"(?:\r?\n)?[ \t]*🌏 Country review:[ \t]*(?P<hint>[^\n]*?)\s*$")
+_LEGACY_UNV_SPLIT_RE = re.compile(
+    r"(?i)\s*(?:;|；|,\s*(?=then\b)|\bthen\b|\buntil\b|\bbefore\b|直到|随后)\s*"
+)
+_FALLBACK_REASON_LABELS: Dict[str, str] = {
+    "upload_failed": "upload failed",
+    "source_download_failed": "source download failed",
+    "ffmpeg_failed": "clip cut failed",
+    "ffmpeg_or_duration_check_failed": "clip cut failed",
+    "source_unavailable": "source unavailable",
+    "no_clip": "clip unavailable",
+}
+_CROSS_VIDEO_FALLBACK_REASONS = frozenset(
+    {"missing_prior_tail", "non_adjacent_videos", "cross_video_span_gt_60s"}
+)
+
+
+def _fmt_mmss(seconds: Optional[float]) -> str:
+    total = int(round(max(0.0, float(seconds or 0.0))))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _mmss_to_sec(mmss: str) -> int:
+    m = re.match(r"^\s*(\d{1,3}):(\d{2})\s*$", mmss or "")
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else 0
+
+
+def _opt_float(value: Any) -> Optional[float]:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def build_tab1_anchor_line(finding: Any) -> str:
+    """Returns the §1.3 human-readable `📍 ...` anchor line (without leading newline) for a finding.
+
+    Reads the runtime clip fields defensively (`getattr`) so legacy findings without them still serialize.
+    `UNVERIFIED` findings always bind to the full 5-minute source video (design §3.6 item 1).
+    """
+    disposition = str(getattr(getattr(finding, "disposition", ""), "value", getattr(finding, "disposition", "")) or "")
+    clip_start = _opt_float(getattr(finding, "clip_start_sec", None))
+    clip_act = _opt_float(getattr(finding, "clip_action_sec", None))
+    clip_conf = _opt_float(getattr(finding, "clip_confirm_sec", None))
+    clip_dur = _opt_float(getattr(finding, "clip_duration_sec", None))
+    capped = bool(getattr(finding, "clip_capped_at_60s", False))
+    stitched_prior = str(getattr(finding, "stitched_from_prior_video", "") or "").strip()
+    origin_ts = str(getattr(finding, "origin_timestamp_in_clip", "") or "").strip()
+    fallback_reason = str(getattr(finding, "clip_fallback_reason", "") or "").strip()
+    conf_global = _opt_float(getattr(finding, "confirm_global_offset_sec", None))
+    global_off = _opt_float(getattr(finding, "global_offset_sec", None)) or 0.0
+
+    if clip_start is not None and clip_act is not None:
+        src_act_sec = clip_start + clip_act
+    else:
+        src_act_sec = global_off
+    if conf_global is not None:
+        src_conf_sec: Optional[float] = conf_global
+    elif clip_start is not None and clip_conf is not None:
+        src_conf_sec = clip_start + clip_conf
+    else:
+        src_conf_sec = None
+
+    if disposition.upper() == "UNVERIFIED":
+        return f"{_ANCHOR_PIN} Full 5m Source Video (Action @{_fmt_mmss(src_act_sec)})"
+    # Cross-video case-B fallbacks (§3.4.3) still produce a real continuous clip of the current video;
+    # only failures without a usable clip bind the full source video.
+    cross_video_fallback = fallback_reason in _CROSS_VIDEO_FALLBACK_REASONS
+    if (fallback_reason and not cross_video_fallback) or not clip_dur or clip_dur <= 0:
+        reason = _FALLBACK_REASON_LABELS.get(fallback_reason, fallback_reason.replace("_", " ")) or "clip unavailable"
+        return f"{_ANCHOR_PIN} Full 5m Source Video (Action @{_fmt_mmss(src_act_sec)}; clip fallback: {reason})"
+
+    dur_txt = f"{int(round(clip_dur))}s"
+    act_txt = _fmt_mmss(clip_act)
+    if cross_video_fallback:
+        origin_video = str(getattr(finding, "origin_video_filename", "") or "").strip()
+        if clip_start is not None:
+            src_start = clip_start
+        else:
+            src_start = global_off
+        conf_txt = _fmt_mmss(clip_conf if clip_conf is not None else clip_dur)
+        src_conf_txt = _fmt_mmss(src_conf_sec if src_conf_sec is not None else src_start + clip_dur)
+        prior_txt = f"; Prior {origin_video} @{origin_ts or '00:00'}" if origin_video else ""
+        return (
+            f"{_ANCHOR_PIN} Clip {act_txt}->{conf_txt} "
+            f"(Source {_fmt_mmss(src_start)}->{src_conf_txt} · {dur_txt}{prior_txt})"
+        )
+    if stitched_prior:
+        # A stitched clip starts in the PRIOR video's frame, so `clip_start + clip_conf` is meaningless
+        # here: the current-video confirm moment is `confirm_global_offset_sec`, else the (slice #0, so
+        # source-equal) `confirm_timestamp_in_clip`, else `global_offset_sec`.
+        confirm_local = str(getattr(finding, "confirm_timestamp_in_clip", "") or "").strip()
+        if conf_global is not None:
+            curr_ts = _fmt_mmss(conf_global)
+        elif re.match(r"^\d{1,3}:\d{2}$", confirm_local):
+            curr_ts = confirm_local
+        else:
+            curr_ts = _fmt_mmss(global_off)
+        conf_txt = _fmt_mmss(clip_conf if clip_conf is not None else clip_dur)
+        return (
+            f"{_ANCHOR_PIN} Clip {act_txt}->{conf_txt} "
+            f"(Prior {stitched_prior} @{origin_ts or '00:00'} -> Curr @{curr_ts} · {dur_txt} stitched)"
+        )
+    if capped:
+        end_txt = _fmt_mmss(clip_conf if clip_conf is not None else clip_dur)
+        src_end = src_conf_sec if src_conf_sec is not None else src_act_sec + clip_dur
+        return (
+            f"{_ANCHOR_PIN} Clip {act_txt}->{end_txt} "
+            f"(Source {_fmt_mmss(src_act_sec)}->{_fmt_mmss(src_end)} · 60s cap; confirm @Source {_fmt_mmss(src_end)})"
+        )
+    if clip_conf is not None and src_conf_sec is not None:
+        return (
+            f"{_ANCHOR_PIN} Clip {act_txt}->{_fmt_mmss(clip_conf)} "
+            f"(Source {_fmt_mmss(src_act_sec)}->{_fmt_mmss(src_conf_sec)} · {dur_txt})"
+        )
+    return f"{_ANCHOR_PIN} Clip {act_txt} (Source {_fmt_mmss(src_act_sec)} · {dur_txt})"
+
+
+def build_tab1_col_h_description(finding: Any) -> str:
+    """Tab1 Col H (`index 7`): evidence text + optional `Observed | To verify` line + optional
+    `🌏 Country review:` hint line + `📍` anchor line (byte-identical to M3 when no hint is set)."""
+    base = _ANCHOR_LINE_RE.sub("", str(getattr(finding, "evidence", "") or "")).rstrip()
+    base = _COUNTRY_HINT_LINE_RE.sub("", base).rstrip()
+    disposition = str(getattr(getattr(finding, "disposition", ""), "value", getattr(finding, "disposition", "")) or "")
+    lines = [base] if base else []
+    if disposition.upper() == "UNVERIFIED":
+        observed = str(getattr(finding, "unverified_observed", "") or "").strip()
+        missing = str(getattr(finding, "unverified_missing", "") or "").strip()
+        if (observed or missing) and not _UNVERIFIED_LINE_RE.search(base):
+            lines.append(f"Observed: {observed or '-'} | To verify: {missing or '-'}")
+    hint = " ".join(str(getattr(finding, "country_review_hint", "") or "").split())
+    if hint:
+        lines.append(f"{_COUNTRY_HINT_PREFIX} {hint}")
+    lines.append(build_tab1_anchor_line(finding))
+    return "\n".join(lines)
+
+
+def split_tab1_col_h_description(desc: str) -> Tuple[str, Dict[str, Any]]:
+    """Strips the trailing `📍` anchor line from Col H and returns `(clean_desc, anchor_fields)`.
+
+    MUST run before `_OSD_CLOCK_RE.search` / `_extract_staff_tags` so anchor times and file names never
+    pollute OSD clock or staff extraction (`R13-L-08`).
+    """
+    raw = str(desc or "")
+    fields: Dict[str, Any] = {
+        "anchor_text": "",
+        "clip_action_mmss": "",
+        "clip_confirm_mmss": "",
+        "source_action_mmss": "",
+        "source_confirm_mmss": "",
+        "clip_duration_sec": 0,
+        "clip_capped_at_60s": False,
+        "stitched_from_prior_video": "",
+        "prior_timestamp_mmss": "",
+        "origin_video_filename": "",
+        "full_source_video": False,
+        "clip_fallback_reason": "",
+        "unverified_observed": "",
+        "unverified_missing": "",
+        "country_review_hint": "",
+    }
+    m_line = _ANCHOR_LINE_RE.search(raw)
+    if m_line:
+        line = m_line.group(0).strip()
+        raw = raw[: m_line.start()].rstrip()
+        fields["anchor_text"] = line
+        m_clip = _ANCHOR_CLIP_RE.match(line)
+        m_full = _ANCHOR_FULL_RE.match(line)
+        if m_clip:
+            fields["clip_action_mmss"] = m_clip.group("act")
+            fields["clip_confirm_mmss"] = m_clip.group("conf") or ""
+            inner = m_clip.group("inner").strip()
+            m_src = _ANCHOR_SOURCE_INNER_RE.match(inner)
+            m_st = _ANCHOR_STITCH_INNER_RE.match(inner)
+            if m_src:
+                fields["source_action_mmss"] = m_src.group("src_act")
+                fields["source_confirm_mmss"] = m_src.group("cap_conf") or m_src.group("src_conf") or ""
+                fields["clip_duration_sec"] = int(round(float(m_src.group("dur"))))
+                fields["clip_capped_at_60s"] = bool(m_src.group("cap"))
+                if m_src.group("fb_prior"):
+                    fields["stitched_from_prior_video"] = ""
+                    fields["prior_timestamp_mmss"] = m_src.group("fb_prior_ts") or ""
+                    fields["origin_video_filename"] = m_src.group("fb_prior").strip()
+            elif m_st:
+                fields["stitched_from_prior_video"] = m_st.group("prior")
+                fields["prior_timestamp_mmss"] = m_st.group("prior_ts")
+                fields["source_confirm_mmss"] = m_st.group("curr_ts")
+                fields["clip_duration_sec"] = int(round(float(m_st.group("dur"))))
+        elif m_full:
+            fields["full_source_video"] = True
+            fields["source_action_mmss"] = m_full.group("act")
+            fields["clip_fallback_reason"] = (m_full.group("reason") or "").strip()
+    m_hint = _COUNTRY_HINT_LINE_RE.search(raw)
+    if m_hint:
+        fields["country_review_hint"] = m_hint.group("hint").strip()
+        raw = raw[: m_hint.start()].rstrip()
+    m_unv = _UNVERIFIED_LINE_RE.search(raw)
+    if m_unv:
+        obs, miss = m_unv.group("obs").strip(), m_unv.group("miss").strip()
+        fields["unverified_observed"] = "" if obs == "-" else obs
+        fields["unverified_missing"] = "" if miss == "-" else miss
+        raw = raw[: m_unv.start()].rstrip()
+    return raw, fields
+
+
+def _legacy_unverified_split(desc: str) -> Tuple[str, str]:
+    """Regex fallback for legacy UNVERIFIED rows without structured `Observed | To verify` text."""
+    text = (desc or "").strip()
+    if not text:
+        return "", ""
+    parts = _LEGACY_UNV_SPLIT_RE.split(text, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        return parts[0].strip(), parts[1].strip()
+    return text, ""
+
 
 def _extract_mmss_and_seconds(timestamp_raw: str) -> Tuple[str, int]:
     match = _MMSS_RE.search(timestamp_raw or "")
@@ -809,14 +1116,45 @@ def _module_code_and_name(rule_id: str) -> Tuple[str, str]:
     return code, name_en
 
 
+def _c4_clause_hits(desc: str) -> Set[str]:
+    """Distinct C4 sub-clauses named in a description (parenthesised attire traits such as
+    `Staff_A (wearing black apron)` are ignored so they never count as an apron violation)."""
+    text = _PAREN_TRAIT_RE.sub(" ", desc or "")
+    lower = text.lower()
+    hits: Set[str] = set()
+    if "手机" in text or re.search(r"\b(?:phones?|smartphones?|mobile)\b", lower):
+        hits.add("PHONE")
+    if "围裙" in text or re.search(r"\baprons?\b", lower):
+        hits.add("APRON")
+    if "口罩" in text or re.search(r"\bmasks?\b", lower):
+        hits.add("MASK")
+    if _C4_ACCESSORY_ATTIRE_EN_RE.search(text) or any(tok in text for tok in _C4_ACCESSORY_ATTIRE_ZH_TOKENS):
+        hits.add("ACCESSORY")
+    if "倚靠" in text or re.search(r"\blean(?:s|ed|ing)?\b", lower):
+        hits.add("LEANING")
+    return hits
+
+
+def _c4_is_multi_clause(desc: str) -> bool:
+    """True for an aggregated multi-item row (`①` + `②`) or one naming 2+ distinct C4 sub-clauses."""
+    text = desc or ""
+    if AGGREGATED_ITEM_MARKERS[0] in text and AGGREGATED_ITEM_MARKERS[1] in text:
+        return True
+    return len(_c4_clause_hits(text)) >= 2
+
+
 def _infer_sub_clause_title_pair(rule_id: str, rule_name: str, description: str) -> Tuple[str, str]:
     desc = description or ""
     lower = desc.lower()
+    if rule_id == "C4" and _c4_is_multi_clause(desc):
+        # A store-report row aggregating several C4 sub-items of one video (`① ... ② ...`) or naming
+        # 2+ distinct C4 sub-clauses gets the parent C4 title, never just the first matched sub-clause.
+        return _CLEAN_SUBTITLE_BY_RULE["C4"], _CLEAN_SUBTITLE_ZH_BY_RULE["C4"]
     if rule_id == "C4":
         if "手机" in desc or "phone" in lower or "mobile" in lower:
             return (
-                "1.4 On-Duty Red Line: Personal Mobile Phone Used in Work Zone",
-                "1.4 在岗行为红线：工作区使用私人手机",
+                "1.4 On-Duty Red Line: Personal Mobile Phone Used at Front Bar While Attending Customer",
+                "1.4 在岗行为红线：前台接待顾客时使用私人手机",
             )
         if "围裙" in desc or "apron" in lower:
             return (
@@ -828,10 +1166,12 @@ def _infer_sub_clause_title_pair(rule_id: str, rule_name: str, description: str)
                 "1.1 Personal Grooming: Mask Not Properly Covering Nose & Mouth",
                 "1.1 个人仪容着装：口罩未规范遮挡口鼻",
             )
-        if "帽" in desc or "发网" in desc or "头发" in desc or "hairnet" in lower or "cap" in lower or "hat" in lower or "hair" in lower:
+        # Head coverings are globally exempt (REQ-021). Staff IDs such as `Staff_A-Male-ShortHair-Glasses`
+        # must never trigger a grooming title, so only whole-word jewelry / attire tokens are matched.
+        if _C4_ACCESSORY_ATTIRE_EN_RE.search(desc) or any(tok in desc for tok in _C4_ACCESSORY_ATTIRE_ZH_TOKENS):
             return (
-                "1.1 Personal Grooming: Missing Work Cap or Hairnet",
-                "1.1 个人仪容着装：未佩戴工作帽及发网",
+                "1.1 Personal Grooming: Prohibited Jewelry, Accessories or Non-Compliant Attire",
+                "1.1 个人仪容着装：违规佩戴首饰配饰或着装不合规",
             )
         if "倚靠" in desc or "lean" in lower:
             return (
@@ -840,8 +1180,8 @@ def _infer_sub_clause_title_pair(rule_id: str, rule_name: str, description: str)
             )
     if rule_id == "A1":
         return (
-            "1.5.5 Mandatory Handwashing Trigger: No 5-Step Handwash Within 5 Min of Contamination",
-            "1.5.5 强制洗手触发场景：触碰污染源后 5 分钟内未执行五步洗手",
+            "1.5.5 High-Risk Handwashing Trigger: 9-Item Contamination Source Contact",
+            "1.5.5 高风险洗手触发源：触碰 9 项高风险污染源",
         )
     if rule_id == "A2":
         return (
@@ -887,12 +1227,58 @@ def _infer_sub_clause_title(rule_id: str, rule_name: str, description: str = "")
     return en_title
 
 
+def build_source_video_url_map(job: Optional[AuditJob]) -> Dict[str, str]:
+    """`{casefolded filename or unambiguous stem: source video URL}` for every video of a job.
+
+    Reads `preflight_report.videos` and, for resumed/partial jobs without a preflight report, the
+    checkpointed slices. A stem key (`001` for `001.mp4`) is only added when exactly one video of the
+    job has that stem, so Col B written either way resolves without ever crossing videos.
+    """
+    if job is None:
+        return {}
+    by_name: Dict[str, str] = {}
+    preflight = getattr(job, "preflight_report", None)
+    for v in (getattr(preflight, "videos", None) or []) if preflight is not None else []:
+        name = str(getattr(v, "filename", "") or "").strip()
+        fid = str(getattr(v, "file_id", "") or "").strip()
+        if name and fid:
+            by_name.setdefault(name, build_source_video_url(fid))
+    for ckpt in (getattr(job, "completed_segments", None) or {}).values():
+        name = str(getattr(ckpt, "filename", "") or "").strip()
+        fid = str(getattr(ckpt, "file_id", "") or "").strip()
+        if name and fid:
+            by_name.setdefault(name, build_source_video_url(fid))
+    out: Dict[str, str] = {}
+    stems: Dict[str, set] = {}
+    for name, url in by_name.items():
+        out.setdefault(name.casefold(), url)
+        stems.setdefault(Path(name).stem.casefold(), set()).add(url)
+    for stem, urls in stems.items():
+        if stem and len(urls) == 1 and stem not in out:
+            out[stem] = next(iter(urls))
+    return out
+
+
+def resolve_source_video_url(source_video_urls: Optional[Dict[str, str]], v_file: str) -> str:
+    """Source video URL for a Tab1 Col B value (exact filename first, then unambiguous stem)."""
+    if not source_video_urls:
+        return ""
+    raw = str(v_file or "").strip()
+    if not raw:
+        return ""
+    hit = source_video_urls.get(raw.casefold())
+    if hit:
+        return hit
+    return source_video_urls.get(Path(raw).stem.casefold(), "")
+
+
 def _build_findings_and_ledger_from_rows(
     *,
     audit_id: str,
     tab1_rows: List[List[Any]],
     tab2_rows: List[List[Any]],
     sop_catalog: List[Dict[str, str]],
+    source_video_urls: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     sop_by_id = {r["rule_id"]: r for r in sop_catalog}
     occ_counter: Dict[str, int] = {}
@@ -900,7 +1286,9 @@ def _build_findings_and_ledger_from_rows(
     findings: List[Dict[str, Any]] = []
 
     for row_idx, raw_row in enumerate(tab1_rows, start=1):
-        row_audit_id = str(raw_row[0] if len(raw_row) > 0 else audit_id).strip() or audit_id
+        row_audit_id = (
+            normalise_sheet_audit_id(raw_row[0], expected_audit_id=audit_id) if len(raw_row) > 0 else audit_id
+        ) or audit_id
         v_file = str(raw_row[1] if len(raw_row) > 1 else "").strip()
         ts_raw = str(raw_row[2] if len(raw_row) > 2 else "").strip()
         rule_id = str(raw_row[3] if len(raw_row) > 3 else "C4").strip() or "C4"
@@ -912,6 +1300,10 @@ def _build_findings_and_ledger_from_rows(
         except (TypeError, ValueError):
             confidence = 0.95
         desc = str(raw_row[7] if len(raw_row) > 7 else "").strip()
+        # R13-L-08: strip the trailing `📍` anchor line BEFORE OSD-clock / staff-tag extraction.
+        desc, anchor = split_tab1_col_h_description(desc)
+        if disposition == "UNVERIFIED" and not (anchor["unverified_observed"] or anchor["unverified_missing"]):
+            anchor["unverified_observed"], anchor["unverified_missing"] = _legacy_unverified_split(desc)
         drive_url = str(raw_row[8] if len(raw_row) > 8 else "").strip()
         raw_status = str(raw_row[9] if len(raw_row) > 9 else INITIAL_REVIEW_STATUS).strip()
         raw_note = str(raw_row[10] if len(raw_row) > 10 else "").strip()
@@ -942,14 +1334,21 @@ def _build_findings_and_ledger_from_rows(
             rule_id, "APAC Cloud Audit Parameters 2026 v1.0"
         )
         rect_en = sop_info.get("rectification_en") or _DEFAULT_RECTIFICATION_BY_RULE.get(
-            rule_id, "Store manager must review the 20s evidence clip with on-duty staff and reinforce compliance in the morning briefing."
+            rule_id, "Store manager must review the evidence clip with on-duty staff and reinforce compliance in the morning briefing."
         )
         rect_zh = sop_info.get("rectification_zh") or _DEFAULT_RECTIFICATION_ZH_BY_RULE.get(
-            rule_id, "请店长对照 20 秒证据视频组织当班员工复盘纠偏，并在晨会宣导。"
+            rule_id, "请店长对照证据视频片段组织当班员工复盘纠偏，并在晨会宣导。"
         )
+        rect_en = format_rectification_for_severity(rect_en, severity, is_zh=False)
+        rect_zh = format_rectification_for_severity(rect_zh, severity, is_zh=True)
         sub_clause_en, sub_clause_zh = _infer_sub_clause_title_pair(rule_id, rule_name_en, desc)
         clean_sub_en = sop_info.get("clean_subtitle_en") or sop_info.get("clean_subtitle") or _CLEAN_SUBTITLE_BY_RULE.get(rule_id) or sub_clause_en
         clean_sub_zh = sop_info.get("clean_subtitle_zh") or _CLEAN_SUBTITLE_ZH_BY_RULE.get(rule_id) or sub_clause_zh
+        full_source_video = bool(anchor["full_source_video"] or disposition == "UNVERIFIED")
+        source_video_url = resolve_source_video_url(source_video_urls, v_file)
+        if not source_video_url and full_source_video and drive_url:
+            # UNVERIFIED / clip-fallback rows: Col I already IS the full source video.
+            source_video_url = drive_url
 
         findings.append(
             {
@@ -1004,6 +1403,22 @@ def _build_findings_and_ledger_from_rows(
                 "preview_url": preview_url,
                 "staff_tag": staff_tag,
                 "staff_list": staff_list,
+                "anchor_text": anchor["anchor_text"],
+                "clip_action_mmss": anchor["clip_action_mmss"],
+                "clip_confirm_mmss": anchor["clip_confirm_mmss"],
+                "source_action_mmss": anchor["source_action_mmss"],
+                "source_confirm_mmss": anchor["source_confirm_mmss"],
+                "clip_duration_sec": anchor["clip_duration_sec"],
+                "clip_capped_at_60s": anchor["clip_capped_at_60s"],
+                "stitched_from_prior_video": anchor["stitched_from_prior_video"],
+                "prior_timestamp_mmss": anchor["prior_timestamp_mmss"],
+                "origin_video_filename": anchor.get("origin_video_filename", ""),
+                "full_source_video": full_source_video,
+                "source_video_url": source_video_url,
+                "clip_fallback_reason": anchor["clip_fallback_reason"],
+                "unverified_observed": anchor["unverified_observed"],
+                "unverified_missing": anchor["unverified_missing"],
+                "country_review_hint": anchor.get("country_review_hint", ""),
                 "initial_review_status": map_sheet_status_to_portal_code(raw_status),
                 "initial_review_note": raw_note,
                 "review_history": [],
@@ -1073,19 +1488,22 @@ def _fallback_rows_from_job(job: AuditJob) -> Tuple[List[List[Any]], List[List[A
                     clean.disposition.value,
                     clean.severity.value,
                     round(clean.confidence, 2),
-                    clean.evidence,
+                    build_tab1_col_h_description(clean),
                     clean.evidence_drive_url or fallback_url,
                     INITIAL_REVIEW_STATUS,
                     "",
                 ]
             )
         lr = ckpt.ledger_row
+        if lr is None:
+            continue
+        # EC-10: `TokenLedgerRow` has no `segment_duration_sec` / `processing_latency_sec` attributes.
         tab2.append(
             [
                 lr.audit_id,
                 lr.video_filename,
                 ckpt.segment_index,
-                round(lr.segment_duration_sec, 1),
+                round(float(getattr(lr, "video_duration_sec", 0.0) or 0.0), 1),
                 lr.resolution,
                 lr.model_version_used,
                 lr.prompt_version_used,
@@ -1094,7 +1512,7 @@ def _fallback_rows_from_job(job: AuditJob) -> Tuple[List[List[Any]], List[List[A
                 lr.thoughts_token_count,
                 lr.total_token_count,
                 round(lr.estimated_cost_usd, 6),
-                round(lr.processing_latency_sec, 2),
+                round(float(getattr(lr, "e2e_latency_ms", 0) or 0) / 1000.0, 2),
                 lr.flagged_events_count,
             ]
         )
@@ -1134,8 +1552,14 @@ async def _record_review_progress_after_write(
     try:
         from .gcs_gateway import match_and_apply_tab1_reviews
 
-        updated_rows, _ = match_and_apply_tab1_reviews([list(r) for r in tab1_rows], applied_updates)
-        rows = [r for r in updated_rows if len(r) > 0 and str(r[0]).strip() == job.job_id] or list(updated_rows)
+        updated_rows, _ = match_and_apply_tab1_reviews(
+            [list(r) for r in tab1_rows], applied_updates, target_audit_id=job.job_id
+        )
+        rows = [
+            r
+            for r in updated_rows
+            if len(r) > 0 and normalise_sheet_audit_id(r[0], expected_audit_id=job.job_id) == job.job_id
+        ] or list(updated_rows)
         total = len(rows)
         reviewed = sum(
             1 for r in rows if map_sheet_status_to_portal_code(str(r[9]) if len(r) > 9 else "") != "PENDING"
@@ -1143,18 +1567,30 @@ async def _record_review_progress_after_write(
         _remember_review_progress(job.job_id, reviewed, total)
         if job_store is None or not callable(getattr(job_store, "get", None)):
             return
+        review_update = {
+            "review_reviewed_count": reviewed,
+            "review_total_count": total,
+            "review_counts_updated_at": time.time(),
+        }
+        cas_reader = getattr(job_store, "get_with_generation", None)
+        cas_writer = getattr(job_store, "save_cas", None)
+        if callable(cas_reader) and callable(cas_writer):
+            # M5: CAS write that never touches `heartbeat_at` (a review must not forge worker liveness)
+            # and never clobbers a concurrent worker update.
+            for _ in range(3):
+                stored, gen = await cas_reader(job.user_id, job.job_id)
+                if stored is None:
+                    return
+                ok, _saved, _gen = await cas_writer(
+                    stored.model_copy(update=review_update), expected_generation=gen, touch_heartbeat=False
+                )
+                if ok:
+                    return
+            return
         stored = await job_store.get(job.user_id, job.job_id)
         if stored is None:
             return
-        await job_store.save(
-            stored.model_copy(
-                update={
-                    "review_reviewed_count": reviewed,
-                    "review_total_count": total,
-                    "review_counts_updated_at": time.time(),
-                }
-            )
-        )
+        await job_store.save(stored.model_copy(update=review_update))
     except Exception as exc:  # noqa: BLE001 - progress is a display hint only
         logger.debug("Could not record review progress for %s: %s", job.job_id, exc)
 
@@ -1193,6 +1629,80 @@ def _attach_review_history_to_findings(
         f["review_history"] = hist
 
 
+def job_split_counts(job: Any) -> Tuple[int, int, int]:
+    """`(violations_found, unverified_count, red_line_count)` for a job (design §1.2 / §3.6 `F-15`).
+
+    Delegates to the single shared `AuditJob.resolved_split_counts()` (v2 counters trusted as stored;
+    legacy v1 JSON recomputed per file with the production dedup, UNVERIFIED never formal / red-line).
+    Duck-typed job doubles without it fall back to their raw counters.
+    """
+    resolver = getattr(job, "resolved_split_counts", None)
+    if callable(resolver):
+        try:
+            viol, unv, red = (int(x) for x in resolver())
+            return viol, unv, red
+        except Exception as exc:  # noqa: BLE001 - display counts must never break the portal
+            logger.debug("Split-count resolve failed for %s: %s", getattr(job, "job_id", "?"), exc)
+    return (
+        int(getattr(job, "violations_found", 0) or 0),
+        int(getattr(job, "unverified_count", 0) or 0),
+        int(getattr(job, "red_line_count", 0) or 0),
+    )
+
+
+def build_country_badge_text(country_code: str, matched_folder: str = "") -> str:
+    """Bilingual active country rule-profile badge (design §4.4); '' for the global baseline."""
+    cc = (country_code or "").strip()
+    if not cc:
+        return ""
+    seg = (matched_folder or "").strip()
+    en = f"🌏 Active Rule Profile: {cc}" + (f" (Matched folder: {seg})" if seg else "")
+    zh = f"适用规则: {cc}" + (f"（匹配目录: {seg}）" if seg else "")
+    return f"{en} / {zh}"
+
+
+# M5 (EC-5): 60-store batch workbench -- 1 bulk `list_for_user(uid, limit=2500)` per unique supervisor
+# instead of 60 sequential GCS reads; test doubles without `list_for_user` fall back to bounded parallel `get`.
+BATCH_WORKBENCH_LIST_LIMIT = 2500
+BATCH_WORKBENCH_GET_CONCURRENCY = 12
+
+
+async def _bulk_fetch_batch_jobs(job_store: Any, tasks: Sequence[Any]) -> Dict[str, Optional[AuditJob]]:
+    live_jobs: Dict[str, Optional[AuditJob]] = {t.job_id: None for t in tasks}
+    if job_store is None or not tasks:
+        return live_jobs
+    lister = getattr(job_store, "list_for_user", None)
+    if callable(lister):
+        wanted_by_user: Dict[str, set] = {}
+        for t in tasks:
+            wanted_by_user.setdefault(str(t.user_id or ""), set()).add(t.job_id)
+        for uid, wanted in wanted_by_user.items():
+            if not uid:
+                continue
+            try:
+                listed = await lister(uid, limit=BATCH_WORKBENCH_LIST_LIMIT)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("Bulk list_for_user(%s) failed; falling back to per-store reads: %s", uid, exc)
+                continue
+            for j in listed or []:
+                jid = getattr(j, "job_id", "")
+                if jid in wanted:
+                    live_jobs[jid] = j
+    missing = [t for t in tasks if live_jobs.get(t.job_id) is None]
+    if missing and callable(getattr(job_store, "get", None)):
+        sem = asyncio.Semaphore(BATCH_WORKBENCH_GET_CONCURRENCY)
+
+        async def _one(t: Any) -> None:
+            async with sem:
+                try:
+                    live_jobs[t.job_id] = await job_store.get(t.user_id, t.job_id)
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.warning("Could not load batch store job %s: %s", t.job_id, exc)
+
+        await asyncio.gather(*(_one(t) for t in missing))
+    return live_jobs
+
+
 async def load_portal_payload(
     *,
     audit_service: Any = None,
@@ -1225,12 +1735,13 @@ async def load_portal_payload(
         from .scheduled_auditor import ScheduledStateStore
 
         state_store = ScheduledStateStore()
-    ok, err_msg = verify_portal_signature(
+    ok, err_msg = _verify_portal_access(
         job_id=job_id,
         user_id=user_id,
         batch_id=batch_id,
         exp=exp,
         sig=sig,
+        viewer_email=viewer_email,
     )
     if not ok:
         raise PermissionError(err_msg)
@@ -1252,9 +1763,7 @@ async def load_portal_payload(
             batch_rec.store_tasks.values(),
             key=lambda x: (x.folder_name, x.job_id),
         )
-        live_jobs: Dict[str, Optional[AuditJob]] = {}
-        for t in sorted_tasks:
-            live_jobs[t.job_id] = await job_store.get(t.user_id, t.job_id)
+        live_jobs = await _bulk_fetch_batch_jobs(job_store, sorted_tasks)
         if viewer_email:
             visibility = await filter_visible_stores(
                 viewer_email,
@@ -1303,6 +1812,10 @@ async def load_portal_payload(
                 if live_job is not None and st_state == "DONE"
                 else t.violations_found
             )
+            st_unv = int(getattr(t, "unverified_count", 0) or 0)
+            st_red = int(getattr(t, "red_line_count", 0) or 0)
+            if live_job is not None and st_state == "DONE":
+                st_viol, st_unv, st_red = job_split_counts(live_job)
             st_sheet = (
                 (live_job.report_sheet_url or t.report_sheet_url)
                 if live_job is not None
@@ -1325,10 +1838,22 @@ async def load_portal_payload(
                     "video_count": t.video_count,
                     "state": st_state,
                     "violations_found": st_viol,
+                    "unverified_count": st_unv,
+                    "red_line_count": st_red,
                     "total_tokens": (
                         live_job.total_tokens_used if live_job is not None else t.total_tokens
                     ),
                     "report_sheet_url": st_sheet,
+                    "country_code": str(
+                        (getattr(live_job, "country_code", "") if live_job is not None else "")
+                        or getattr(t, "country_code", "")
+                        or ""
+                    ),
+                    "matched_country_folder": str(
+                        (getattr(live_job, "matched_country_folder", "") if live_job is not None else "")
+                        or getattr(t, "matched_country_folder", "")
+                        or ""
+                    ),
                     "error_message": (
                         (
                             live_job.error_message
@@ -1400,10 +1925,16 @@ async def load_portal_payload(
             # Filter to rows belonging to this audit_id if multiple audits shared one Sheet,
             # or show all rows in the store's report Sheet if none match `target_job.job_id`.
             matching_t1 = [
-                r for r in tab1_rows if len(r) > 0 and str(r[0]).strip() == target_job.job_id
+                r
+                for r in tab1_rows
+                if len(r) > 0
+                and normalise_sheet_audit_id(r[0], expected_audit_id=target_job.job_id) == target_job.job_id
             ]
             matching_t2 = [
-                r for r in tab2_rows if len(r) > 0 and str(r[0]).strip() == target_job.job_id
+                r
+                for r in tab2_rows
+                if len(r) > 0
+                and normalise_sheet_audit_id(r[0], expected_audit_id=target_job.job_id) == target_job.job_id
             ]
             if matching_t1 or matching_t2:
                 tab1_rows = matching_t1
@@ -1439,6 +1970,7 @@ async def load_portal_payload(
         tab1_rows=tab1_rows,
         tab2_rows=tab2_rows,
         sop_catalog=sop_catalog,
+        source_video_urls=build_source_video_url_map(target_job),
     )
 
     eff_audit_bucket = audit_bucket if audit_bucket is not None else audit_log_bucket()
@@ -1482,11 +2014,24 @@ async def load_portal_payload(
         else len(target_job.completed_segments)
     )
 
+    split_viol, split_unv, split_red = job_split_counts(target_job)
+    if not target_job.completed_segments and not bool(getattr(target_job, "counts_split_v2", False)) and findings:
+        # Sheet-only legacy job: derive the split from the Tab1 rows actually displayed.
+        split_unv = sum(1 for f in findings if f.get("disposition") == "UNVERIFIED")
+        split_viol = len(findings) - split_unv
+        split_red = sum(
+            1 for f in findings if f.get("disposition") != "UNVERIFIED" and f.get("severity") == "RED_LINE"
+        )
+
     return {
         "store_name": store_name,
         "audit_id": target_job.job_id,
         "user_id": target_job.user_id,
         "job_state": target_job.state.value.upper(),
+        "violations_found": split_viol,
+        "unverified_count": split_unv,
+        "red_line_count": split_red,
+        "counts_split_v2": bool(getattr(target_job, "counts_split_v2", False)),
         "completed_segments_count": len(target_job.completed_segments),
         "planned_segments_count": total_segs,
         "error_message": (
@@ -1503,6 +2048,12 @@ async def load_portal_payload(
         "sheet_url": target_job.report_sheet_url or "",
         "active_model_version": target_job.active_model_version or "gemini-3.8-flash",
         "active_prompt_version": target_job.active_prompt_version or "APAC Cloud Audit Parameters 2026 v1.0",
+        "country_code": str(getattr(target_job, "country_code", "") or ""),
+        "matched_country_folder": str(getattr(target_job, "matched_country_folder", "") or ""),
+        "country_badge": build_country_badge_text(
+            str(getattr(target_job, "country_code", "") or ""),
+            str(getattr(target_job, "matched_country_folder", "") or ""),
+        ),
         "findings": findings,
         "token_ledger": token_ledger,
         "sop_rules": sop_catalog,
@@ -1539,6 +2090,7 @@ def _warn_audit_bucket_missing_once() -> None:
 def _compute_review_audit_changes(
     tab1_rows: Sequence[Sequence[Any]],
     normalized_updates: List[Dict[str, str]],
+    target_audit_id: str = "",
 ) -> List[Tuple[Dict[str, str], List[Any], str, str, str, str]]:
     """`(update, row, old_status, new_status, old_note, new_note)` for every update that changes a row.
 
@@ -1550,11 +2102,13 @@ def _compute_review_audit_changes(
     working: List[List[Any]] = [list(r) for r in tab1_rows]
     changes: List[Tuple[Dict[str, str], List[Any], str, str, str, str]] = []
     for upd in normalized_updates:
-        updated_rows, patches = match_and_apply_tab1_reviews(working, [upd])
+        updated_rows, patches = match_and_apply_tab1_reviews(working, [upd], target_audit_id=target_audit_id)
         if not patches:
             continue
         idx = patches[0][0] - 2
-        before = [str(c) for c in list(working[idx])[:11]] + [""] * max(0, 11 - len(working[idx]))
+        before = [_sheet_cell_to_str(c) for c in list(working[idx])[:11]] + [""] * max(0, 11 - len(working[idx]))
+        # Canonical (normalised) audit id, e.g. legacy int `5814` -> `005814`, `581475.0` -> `581475`.
+        before[0] = str(updated_rows[idx][0])
         old_status, old_note = before[9], before[10]
         new_status, new_note = str(patches[0][1]), str(patches[0][2])
         working = updated_rows
@@ -1605,12 +2159,13 @@ async def apply_portal_reviews(
 
         state_store = ScheduledStateStore()
     eff_updates = updates if updates is not None else (reviews or [])
-    ok, err_msg = verify_portal_signature(
+    ok, err_msg = _verify_portal_access(
         job_id=job_id,
         user_id=user_id,
         batch_id=batch_id,
         exp=exp,
         sig=sig,
+        viewer_email=viewer_email,
     )
     if not ok:
         raise PermissionError(err_msg)
@@ -1675,7 +2230,9 @@ async def apply_portal_reviews(
     current_tab1, _ = await gateway.read_report_sheet_data(
         target_job.folder_id, target_job.report_sheet_url
     )
-    changes = _compute_review_audit_changes(current_tab1 or [], normalized_updates)
+    changes = _compute_review_audit_changes(
+        current_tab1 or [], normalized_updates, target_audit_id=target_job.job_id
+    )
     if not changes:
         return {
             "ok": True,
@@ -1690,7 +2247,10 @@ async def apply_portal_reviews(
     reviewer = (viewer_email or "").strip().lower() if iap_mode else ""
     store_scope = target_job.job_id if batch_id else ""
     bucket = audit_bucket if audit_bucket is not None else audit_log_bucket()
-    writer = audit_writer or write_review_audit_records
+    # Resolve the writer through the module at call time so patched/replaced writers are honoured.
+    from . import review_audit_log as _review_audit_log_mod
+
+    writer = audit_writer or getattr(_review_audit_log_mod, "write_review_audit_records", write_review_audit_records)
 
     def _records(phase: str) -> List[Dict[str, Any]]:
         return [
@@ -1765,7 +2325,7 @@ _SUPERVISOR_PORTAL_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>CHAGEE · Store AI Audit Supervisor Workbench — __PORTAL_STORE_NAME__ #__PORTAL_AUDIT_ID__</title>
-<meta name="description" content="CHAGEE · Store AI Audit Supervisor Workbench (CHAGEE 霸王茶姬 · 门店 AI 视频稽核督导工作台): SOP module evidence cards, 20-second video clip preview, and 48-hour rectification notice." />
+<meta name="description" content="CHAGEE · Store AI Audit Supervisor Workbench (CHAGEE 霸王茶姬 · 门店 AI 视频稽核督导工作台): SOP module evidence cards, adaptive evidence video clip preview, and 48-hour rectification notice." />
 <style>
   /* ============================================================
      Design tokens — 克制的三色语义体系（红线 / 偏差 / 合规）
@@ -1860,6 +2420,15 @@ _SUPERVISOR_PORTAL_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .tag-slate  { background: var(--slate-soft); color: var(--ink-500); }
   .tag-solid-red   { background: var(--red);   color: #fff; }
   .tag-solid-amber { background: var(--amber); color: #fff; }
+  .tag-solid-amber-unv { background: #d97706; color: #fff; }
+  .tag-amber-unv { background: #fff7ed; color: #b45309; border: 1px solid #fdba74; }
+  .unv-section { margin-top: 28px; border: 2px solid #f59e0b; border-radius: 14px; background: #fffbeb; padding: 16px; }
+  .unv-section .unv-head h2 { color: #b45309; margin: 0 0 4px; }
+  .unv-section .unv-head p { color: #92400e; margin: 0 0 12px; font-size: 12.5px; }
+  .unv-lines { margin: 8px 0; padding: 8px 10px; border-radius: 8px; background: #fff7ed; font-size: 12.5px; line-height: 1.5; }
+  .unv-lines .unv-l { display: block; }
+  .unv-lines .unv-k { font-weight: 700; color: #b45309; }
+  .anchor-line { margin: 6px 0; font-size: 11.5px; color: var(--muted, #555); }
   .tag-solid-dark  { background: rgba(10,12,16,.78); color: #fff; backdrop-filter: blur(6px); }
 
   .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
@@ -1952,6 +2521,11 @@ _SUPERVISOR_PORTAL_HTML_TEMPLATE = r"""<!DOCTYPE html>
     text-decoration: none; color: #D5D9E0; background: rgba(255,255,255,.06);
     border: 1px solid rgba(255,255,255,.12); transition: all .14s;
   }
+  .bs-chip, .bs-step {
+    border: 1px solid rgba(255,255,255,.25); background: rgba(255,255,255,.06); color: inherit;
+    border-radius: 999px; padding: 3px 10px; margin: 0 3px; cursor: pointer; font-size: 12px;
+  }
+  .bs-chip.active { background: rgba(255,255,255,.22); color: #fff; }
   .batch-pill:hover { background: rgba(255,255,255,.14); color: #fff; }
   .batch-pill.active {
     background: var(--red); border-color: var(--red); color: #fff; font-weight: 700;
@@ -2423,7 +2997,13 @@ _SUPERVISOR_PORTAL_HTML_TEMPLATE = r"""<!DOCTYPE html>
   .modal-head .mt { min-width: 0; flex: 1; }
   .modal-head .mt .l1 { font-size: 11.5px; color: #969DA9; font-weight: 600; letter-spacing: .04em; }
   .modal-head .mt .l2 { font-size: 15px; font-weight: 700; letter-spacing: -.012em; margin-top: 2px; }
-  .modal-head .ma { display: flex; align-items: center; gap: 8px; }
+  .modal-head .ma { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+  .modal-head .ma [hidden] { display: none !important; }
+  @media (max-width: 720px) {
+    .modal-head .mt { flex-basis: 100%; }
+    .modal-head .ma { justify-content: flex-start; gap: 6px; }
+    .modal-head .ma .btn { padding-left: 10px; padding-right: 10px; }
+  }
   .modal-body { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(320px, .9fr); overflow: hidden; flex: 1; }
   @media (max-width: 900px) { .modal-body { grid-template-columns: 1fr; overflow-y: auto; } }
   .vstage { background: #0A0C10; display: flex; flex-direction: column; min-height: 0; }
@@ -2541,6 +3121,7 @@ _SUPERVISOR_PORTAL_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span class="sep">/</span>
           <a id="hd-folder" href="#" target="_blank" rel="noopener">Store Folder ↗</a>
           <a id="hd-sheet" href="#" target="_blank" rel="noopener">Source Sheet ↗</a>
+          <span id="hd-country" hidden></span>
         </div>
       </div>
     </div>
@@ -2667,7 +3248,7 @@ _SUPERVISOR_PORTAL_HTML_TEMPLATE = r"""<!DOCTYPE html>
           <button id="sev-ALL"      aria-pressed="true"  onclick="setFilter('sev','ALL')"><span id="lbl-sev-ALL">All Events</span> <span class="ct" id="ct-sev-ALL"></span></button>
           <button id="sev-RED_LINE" aria-pressed="false" class="is-red" onclick="setFilter('sev','RED_LINE')"><i class="dot dot-red"></i> <span id="lbl-sev-RED">Red Line</span> <span class="ct" id="ct-sev-RED_LINE"></span></button>
           <button id="sev-NORMAL"   aria-pressed="false" onclick="setFilter('sev','NORMAL')"><i class="dot dot-amber"></i> <span id="lbl-sev-NORMAL">Standard</span> <span class="ct" id="ct-sev-NORMAL"></span></button>
-          <button id="sev-UNVERIFIED" aria-pressed="false" onclick="setFilter('sev','UNVERIFIED')"><span id="lbl-sev-UNVERIFIED">Unverified</span> <span class="ct" id="ct-sev-UNVERIFIED"></span></button>
+          <button id="sev-UNVERIFIED" aria-pressed="false" onclick="setFilter('sev','UNVERIFIED')"><span id="lbl-sev-UNVERIFIED">🟠 Pending Manual Check</span> <span class="ct" id="ct-sev-UNVERIFIED"></span></button>
         </div>
 
         <nav class="jump" id="jump-nav" aria-label="Module Navigation"></nav>
@@ -2735,7 +3316,8 @@ _SUPERVISOR_PORTAL_HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="ma">
         <button class="btn btn-ghost-dark btn-sm" id="mv-prev" onclick="stepVideo(-1)">← Prev</button>
         <button class="btn btn-ghost-dark btn-sm" id="mv-next" onclick="stepVideo(1)">Next →</button>
-        <a class="btn btn-ghost-dark btn-sm" id="mv-drive" href="#" target="_blank" rel="noopener">Open in Drive ↗</a>
+        <a class="btn btn-ghost-dark btn-sm" id="mv-drive" href="#" target="_blank" rel="noopener" hidden>Evidence Clip (Drive) ↗</a>
+        <a class="btn btn-ghost-dark btn-sm" id="mv-source-drive" href="#" target="_blank" rel="noopener" hidden>5m Source Video (Drive) ↗</a>
         <button class="btn btn-ghost-dark btn-sm" id="mv-close" onclick="closeVideo()">Close ESC</button>
       </div>
     </div>
@@ -2754,7 +3336,7 @@ _SUPERVISOR_PORTAL_HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="frame"><iframe id="mv-iframe" src="" allow="autoplay; encrypted-media" allowfullscreen title="Violation Evidence Clip"></iframe></div>
         <div class="cap">
-          <span id="mv-cap-note">Evidence clip spans 2s before to 18s after the detected violation</span>
+          <span id="mv-cap-note">Adaptive continuous evidence clip anchored around the detected action</span>
           <span id="mv-ts"></span>
         </div>
       </div>
@@ -2926,7 +3508,10 @@ function setAuthUser(v) {
   renderSections();
   if (activeId != null && document.getElementById("modal-video").classList.contains("open")) {
     const f = F.find(x => x.id === activeId);
-    if (f) document.getElementById("mv-iframe").src = PREVIEW(f);
+    if (f) {
+      document.getElementById("mv-iframe").src = PREVIEW(f);
+      setModalDriveLinks(f);  // header Drive buttons follow the newly selected account immediately
+    }
   }
   toast(authUser === null
     ? tr("Switched back to default Google account", "已切回默认 Google 账号")
@@ -2964,6 +3549,9 @@ const esc = s => String(s ?? "")
   .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 const stateOf = id => review[id] || { status: "PENDING", note: "" };
+/* UNVERIFIED (Pending Manual Check) items stay out of the formal violation flow until a supervisor confirms them. */
+const isUnv = f => f.disposition === "UNVERIFIED";
+const isPendingUnv = f => isUnv(f) && stateOf(f.id).status !== "CONFIRMED_VIOLATION";
 const staffKey = f => (f.staff_list && f.staff_list.length > 1) ? tr("Multiple Staff", "多人") : f.staff_tag;
 
 function persist() {
@@ -3017,7 +3605,7 @@ function applyLangUI() {
   setTxt("lbl-sev-ALL", "All Events", "全部事件");
   setTxt("lbl-sev-RED", "Red Line", "红线");
   setTxt("lbl-sev-NORMAL", "Standard", "一般偏差");
-  setTxt("lbl-sev-UNVERIFIED", "Unverified", "盲区待核");
+  setTxt("lbl-sev-UNVERIFIED", "🟠 Pending Manual Check", "🟠 待人工确认");
   const qEl = document.getElementById("q");
   if (qEl) qEl.placeholder = tr("Search clause A2 / staff / phone / handwash / scoop…", "搜索条款 A2 / 员工 / 手机 / 洗手 / 冰铲…");
   const moreRow = document.getElementById("more-row");
@@ -3032,7 +3620,8 @@ function applyLangUI() {
   setTxt("ap-ledger-title", "Video Token Consumption & Cost Ledger", "视频 Token 消耗与算力账单");
   setTxt("mv-prev", "← Prev", "← 上一条");
   setTxt("mv-next", "Next →", "下一条 →");
-  setTxt("mv-drive", "Open in Drive ↗", "Drive 原片 ↗");
+  setTxt("mv-drive", clipVideoLabelEn(activeClipUrl), clipVideoLabelZh(activeClipUrl));
+  setTxt("mv-source-drive", srcVideoLabelEn(activeSourceUrl), srcVideoLabelZh(activeSourceUrl));
   setTxt("mv-close", "Close ESC", "关闭 ESC");
   setHtml(
     "mv-notice-txt",
@@ -3040,7 +3629,7 @@ function applyLangUI() {
     '播放器里显示 Google <b>「You need access」</b>？该切片未开启链接共享，或当前登录账号无权限。'
   );
   setTxt("mv-opt-default", "Default Account", "默认账号");
-  setTxt("mv-cap-note", "Evidence clip spans 2s before to 18s after the detected violation", "证据切片覆盖违规发生前 2 秒至后 18 秒");
+  setTxt("mv-cap-note", "Adaptive continuous evidence clip anchored around the detected action", "围绕检测动作自适应连续截取的证据视频片段");
   setTxt("mr-kicker", "Ready to paste into Google Chat / Feishu / WeCom", "可直接粘贴至 Google Chat / 飞书 / 企微群");
   setTxt("mr-title", "Store AI Cloud Audit — 48-Hour Rectification Notice", "门店 AI 云稽核 48 小时整改通知单");
   setTxt("mr-btn-copy", "Copy Full Text", "复制全文");
@@ -3238,6 +3827,8 @@ async function copyText(txt, okMsg) {
 
 function hl(text) {
   let s = esc(text);
+  // Multi-item store-report rows (`① ...\n② ...`) render one item per line (cards + modal).
+  s = s.replace(/\r?\n/g, "<br />");
   s = s.replace(/((?:Staff|Employee|Partner|Worker|员工)\s*[A-Z0-9]+)/gi, '<span class="hl-s">$1</span>');
   s = s.replace(/(\d{2}:\d{2}(?::\d{2})?(?:\s*[-–]\s*\d{2}:\d{2}(?::\d{2})?)?)/g, '<span class="hl-t">$1</span>');
   return s;
@@ -3245,9 +3836,9 @@ function hl(text) {
 
 /* ---------- Filters ---------- */
 function matches(f) {
-  if (filters.sev === "RED_LINE"   && f.severity !== "RED_LINE") return false;
-  if (filters.sev === "NORMAL"     && f.severity !== "NORMAL") return false;
-  if (filters.sev === "UNVERIFIED" && f.disposition !== "UNVERIFIED") return false;
+  if (filters.sev === "RED_LINE"   && (f.severity !== "RED_LINE" || isPendingUnv(f))) return false;
+  if (filters.sev === "NORMAL"     && (f.severity !== "NORMAL" || isPendingUnv(f))) return false;
+  if (filters.sev === "UNVERIFIED" && !isUnv(f)) return false;
   if (filters.video !== "ALL" && f.video_short !== filters.video) return false;
   if (filters.staff !== "ALL" && staffKey(f) !== filters.staff) return false;
   if (filters.rev   !== "ALL" && stateOf(f.id).status !== filters.rev) return false;
@@ -3259,9 +3850,54 @@ function matches(f) {
   return true;
 }
 
+let BATCH_STORE_CHIP = "all";
+function batchStoreMatchesChip(st, chip) {
+  const s = String((st && st.state) || "").toUpperCase();
+  if (chip === "red") return Number(st.red_line_count) > 0;
+  if (chip === "pending") return Number(st.unverified_count) > 0;
+  if (chip === "failed") return s === "FAILED" || s === "REJECTED" || s === "QUEUED";
+  return true;
+}
+function filterBatchStoreOptions(q) {
+  const sel = document.getElementById("batch-store-select");
+  if (!sel || !sel.options) return;
+  const input = document.getElementById("batch-store-search");
+  const needle = String(q !== undefined ? q : (input ? input.value : "") || "").trim().toLowerCase();
+  const stores = DATA.batch_stores || [];
+  Array.from(sel.options).forEach((o, i) => {
+    const st = stores[i] || {};
+    const hay = (String(o.textContent || "") + " " + String(st.job_id || "") + " " + String(st.country_code || "")).toLowerCase();
+    o.hidden = (Boolean(needle) && !hay.includes(needle)) || !batchStoreMatchesChip(st, BATCH_STORE_CHIP);
+  });
+}
+function setBatchStoreChip(chip) {
+  BATCH_STORE_CHIP = chip || "all";
+  document.querySelectorAll(".bs-chip").forEach(el => {
+    el.className = "bs-chip" + (el.getAttribute("data-chip") === BATCH_STORE_CHIP ? " active" : "");
+  });
+  filterBatchStoreOptions();
+  return false;
+}
+function stepBatchStore(delta) {
+  const stores = DATA.batch_stores || [];
+  if (!stores.length) return false;
+  let cur = stores.findIndex(st => Boolean(st.active) || st.job_id === DATA.audit_id);
+  if (cur < 0) cur = 0;
+  const next = Math.max(0, Math.min(stores.length - 1, cur + delta));
+  const sel = document.getElementById("batch-store-select");
+  const opt = sel && sel.options ? sel.options[next] : null;
+  if (next !== cur && opt && opt.value) location.href = opt.value;
+  return false;
+}
+
 /* ---------- Verdict Hero ---------- */
 function renderHero() {
   document.getElementById("hd-store").textContent = DATA.store_name || tr("Store Audit", "门店稽核");
+  const countryEl = document.getElementById("hd-country");
+  if (countryEl) {
+    if (DATA.country_badge) { countryEl.textContent = DATA.country_badge; countryEl.hidden = false; }
+    else { countryEl.textContent = ""; countryEl.hidden = true; }
+  }
   document.getElementById("hd-audit").textContent = "#" + (DATA.audit_id || "");
   const folderLink = document.getElementById("hd-folder");
   const sheetLink = document.getElementById("hd-sheet");
@@ -3286,16 +3922,47 @@ function renderHero() {
   if (batchStores.length > 0) {
     batchBar.hidden = false;
     const inner = document.getElementById("batch-switcher-inner");
-    inner.innerHTML = '<span class="bs-label">' + tr("🏪 Store Switcher:", "🏪 批次门店切换：") + '</span>' + batchStores.map(st => {
+    const storeHref = st => st.switch_url || ("/portal?batch=" + encodeURIComponent(batchId)
+      + "&store=" + encodeURIComponent(st.job_id)
+      + "&exp=" + encodeURIComponent(auth.exp || DATA.exp || 0)
+      + "&sig=" + encodeURIComponent(auth.sig || DATA.sig || ""));
+    if (batchStores.length > 8) {
+      /* Large batches: searchable store dropdown instead of an overflowing pill row (design §1.3). */
+      const chip = (key, label) => '<button type="button" class="bs-chip' + (BATCH_STORE_CHIP === key ? ' active' : '') + '" data-chip="' + key + '" onclick="return setBatchStoreChip(\'' + key + '\')">' + label + '</button>';
+      inner.innerHTML = '<span class="bs-label">' + tr("🏪 Store Switcher (" + batchStores.length + "):", "🏪 批次门店切换（" + batchStores.length + " 家）：") + '</span>'
+        + '<button type="button" class="bs-step" onclick="return stepBatchStore(-1)">' + tr("◀ Prev", "◀ 上一家") + '</button>'
+        + '<input type="search" id="batch-store-search" placeholder="' + tr("🔍 Search store name / country / ID...", "🔍 搜索门店名 / 国家 / 单号...") + '" oninput="filterBatchStoreOptions(this.value)" />'
+        + '<select id="batch-store-select" onchange="if (this.value) location.href = this.value">'
+        + batchStores.map(st => {
+            const isCur = Boolean(st.active) || st.job_id === DATA.audit_id;
+            const vCount = st.violations_found !== undefined ? st.violations_found : (st.findings_count || 0);
+            const unvCount = Number(st.unverified_count) || 0;
+            const stU = String(st.state || "").toUpperCase();
+            const stIcon = stU === "DONE" ? "✅" : (stU === "RUNNING" || stU === "DISPATCHING" ? "⏳" : (stU === "QUEUED" ? "🕒" : "⚠️"));
+            return '<option value="' + esc(storeHref(st)) + '"' + (isCur ? ' selected' : '') + '>'
+              + stIcon + ' ' + esc(st.folder_name) + (st.country_code ? ' 🌏' + esc(st.country_code) : '') + ' (' + tr("Violations: ", "违规 ") + vCount + ' | ' + tr("Pending Manual Check: ", "待人工确认 ") + unvCount + ')</option>';
+          }).join("")
+        + '</select>'
+        + '<button type="button" class="bs-step" onclick="return stepBatchStore(1)">' + tr("Next ▶", "下一家 ▶") + '</button>'
+        + '<span class="bs-chips">'
+        + chip("all", tr("All", "全部"))
+        + chip("red", tr("🔴 With Red Lines", "🔴 含红线"))
+        + chip("pending", tr("🟠 With Pending Check", "🟠 待人工确认"))
+        + chip("failed", tr("❌ Failed or Queued", "❌ 失败或排队"))
+        + '</span>';
+      filterBatchStoreOptions();
+    } else inner.innerHTML = '<span class="bs-label">' + tr("🏪 Store Switcher:", "🏪 批次门店切换：") + '</span>' + batchStores.map(st => {
       const isCur = Boolean(st.active) || st.job_id === DATA.audit_id;
-      const stIcon = st.state === "DONE" ? "✅" : (st.state === "RUNNING" ? "⏳" : "⚠️");
+      const stIcon = st.state === "DONE" ? "✅" : (st.state === "RUNNING" || st.state === "DISPATCHING" ? "⏳" : (st.state === "QUEUED" ? "🕒" : "⚠️"));
       const vCount = st.violations_found !== undefined ? st.violations_found : (st.findings_count || 0);
       const href = st.switch_url || ("/portal?batch=" + encodeURIComponent(batchId)
         + "&store=" + encodeURIComponent(st.job_id)
         + "&exp=" + encodeURIComponent(auth.exp || DATA.exp || 0)
         + "&sig=" + encodeURIComponent(auth.sig || DATA.sig || ""));
       return '<a class="batch-pill' + (isCur ? ' active' : '') + '" href="' + esc(href) + '" onclick="return onBatchPillClick(event, \'' + esc(st.job_id) + '\')">'
-        + stIcon + ' ' + esc(st.folder_name) + ' (' + vCount + tr("", "项") + ')</a>';
+        + stIcon + ' ' + esc(st.folder_name) + (st.country_code ? ' 🌏' + esc(st.country_code) : '') + ' (' + vCount + tr("", "项")
+        + (Number(st.unverified_count) > 0 ? tr(" · 🟠 " + st.unverified_count + " pending", " · 🟠 待人工确认 " + st.unverified_count) : "")
+        + ')</a>';
     }).join("");
   } else {
     batchBar.hidden = true;
@@ -3303,7 +3970,14 @@ function renderHero() {
 
   /* Job Status Banner */
   const bannerEl = document.getElementById("job-status-banner");
-  if (DATA.job_state === "RUNNING") {
+  if (DATA.job_state === "QUEUED" || DATA.job_state === "DISPATCHING") {
+    bannerEl.hidden = false;
+    bannerEl.className = "job-status-banner running";
+    bannerEl.textContent = tr(
+      "🕒 Queued: this store is waiting for a free concurrency slot and will start automatically when an earlier store finishes.",
+      "🕒 排队中：该门店正在等待空闲并发槽位，前序门店完成后将自动开始稽核。"
+    );
+  } else if (DATA.job_state === "RUNNING") {
     bannerEl.hidden = false;
     bannerEl.className = "job-status-banner running";
     bannerEl.textContent = tr(
@@ -3319,9 +3993,10 @@ function renderHero() {
     bannerEl.hidden = true;
   }
 
-  const red = F.filter(f => f.severity === "RED_LINE");
-  const nor = F.filter(f => f.severity === "NORMAL");
-  const hitClauses = [...new Set(F.map(f => f.rule_id))];
+  const formalF = F.filter(f => !isPendingUnv(f));
+  const red = formalF.filter(f => f.severity === "RED_LINE");
+  const nor = formalF.filter(f => f.severity === "NORMAL");
+  const hitClauses = [...new Set(formalF.map(f => f.rule_id))];
 
   document.getElementById("v-red").textContent = red.length;
   document.getElementById("v-normal").textContent = nor.length;
@@ -3331,15 +4006,20 @@ function renderHero() {
     : ("/ " + (DATA.sop_rules || []).length + " total");
 
   const noteEl = document.getElementById("v-note");
-  if (F.length === 0) {
+  if (formalF.length === 0) {
     noteEl.className = "verdict-note is-clean";
-    noteEl.innerHTML = tr(
-      "<b>✓ Zero SOP violations detected in this audit.</b> All inspected CCTV clips comply with CHAGEE APAC audit standards.",
-      "<b>✓ 本次稽核未检出任何 SOP 违规事件</b>，全部监控原片均符合 CHAGEE APAC 稽核标准。"
-    );
+    noteEl.innerHTML = F.length === 0
+      ? tr(
+          "<b>✓ Zero SOP violations detected in this audit.</b> All inspected CCTV clips comply with CHAGEE APAC audit standards.",
+          "<b>✓ 本次稽核未检出任何 SOP 违规事件</b>，全部监控原片均符合 CHAGEE APAC 稽核标准。"
+        )
+      : tr(
+          "<b>✓ No formal SOP violations confirmed in this audit.</b>",
+          "<b>✓ 本次稽核未确认任何正式 SOP 违规事件</b>。"
+        );
   } else if (red.length === 0) {
     noteEl.className = "verdict-note";
-    const staffSet = [...new Set(F.flatMap(f => f.staff_list || [f.staff_tag]))];
+    const staffSet = [...new Set(formalF.flatMap(f => f.staff_list || [f.staff_tag]))];
     noteEl.innerHTML = isZh()
       ? ("本次稽核未触发红线零容忍违规，共检出 <b>" + nor.length + " 项一般操作偏差</b>，建议店长在晨会宣导纠偏。涉事人员：" + staffSet.map(esc).join(" / ") + "。")
       : ("No zero-tolerance red-line violations triggered. Detected <b>" + nor.length + " standard SOP deviation(s)</b> for morning briefing coaching. Involved staff: " + staffSet.map(esc).join(" / ") + ".");
@@ -3364,10 +4044,18 @@ function renderHero() {
         + ". Involved staff: " + staffSet.map(esc).join(" / ") + ".");
   }
 
+  const pendingUnvN = F.filter(isPendingUnv).length;
+  if (pendingUnvN > 0) {
+    noteEl.innerHTML += tr(
+      " <b>🟠 " + pendingUnvN + " Pending Manual Check item(s)</b> are listed separately below and are not counted as violations until a supervisor confirms them.",
+      " <b>🟠 另有 " + pendingUnvN + " 项待人工确认</b>，已在下方独立分组展示，督导确认前不计入违规。"
+    );
+  }
+
   const mods = Object.keys(MODULE_META).sort((a, b) => MODULE_META[a].order - MODULE_META[b].order);
-  const maxN = Math.max(...mods.map(m => F.filter(f => f.module_code === m).length), 1);
+  const maxN = Math.max(...mods.map(m => formalF.filter(f => f.module_code === m).length), 1);
   document.getElementById("v-modbars").innerHTML = mods.map(m => {
-    const list = F.filter(f => f.module_code === m);
+    const list = formalF.filter(f => f.module_code === m);
     const r = list.filter(f => f.severity === "RED_LINE").length;
     const n = list.length - r;
     const scale = list.length / maxN * 100;
@@ -3420,9 +4108,9 @@ function renderToolbarCounts() {
   };
   const pool = F.filter(base);
   document.getElementById("ct-sev-ALL").textContent = pool.length;
-  document.getElementById("ct-sev-RED_LINE").textContent = pool.filter(f => f.severity === "RED_LINE").length;
-  document.getElementById("ct-sev-NORMAL").textContent = pool.filter(f => f.severity === "NORMAL").length;
-  document.getElementById("ct-sev-UNVERIFIED").textContent = pool.filter(f => f.disposition === "UNVERIFIED").length;
+  document.getElementById("ct-sev-RED_LINE").textContent = pool.filter(f => f.severity === "RED_LINE" && !isPendingUnv(f)).length;
+  document.getElementById("ct-sev-NORMAL").textContent = pool.filter(f => f.severity === "NORMAL" && !isPendingUnv(f)).length;
+  document.getElementById("ct-sev-UNVERIFIED").textContent = "(" + pool.filter(isUnv).length + ")";
 
   ["ALL", "RED_LINE", "NORMAL", "UNVERIFIED"].forEach(k =>
     document.getElementById("sev-" + k).setAttribute("aria-pressed", String(filters.sev === k)));
@@ -3557,6 +4245,56 @@ function renderAuditHistoryHtml(f, isModal) {
 }
 
 /* ---------- Evidence Card ---------- */
+function clipLabel(f) {
+  if (isUnv(f) || f.full_source_video) return tr("▶ 5m Full Source Video", "▶ 5 分钟完整原视频");
+  const d = Math.round(Number(f.clip_duration_sec) || 0);
+  return d > 0 ? tr("▶ " + d + "s Evidence Clip", "▶ " + d + " 秒证据视频片段") : tr("▶ Evidence Clip", "▶ 证据视频片段");
+}
+
+function anchorSummary(f) {
+  /* Human-readable clip/source anchor rebuilt from the Tab1 Col H `📍` line (design §1.3). */
+  if (isUnv(f) || f.full_source_video) {
+    const at = f.source_action_mmss || f.mmss;
+    return tr("📍 Full 5m source video · jump to " + at, "📍 5 分钟完整原视频 · 跳转至 " + at)
+      + (f.clip_fallback_reason ? tr(" (clip fallback: " + f.clip_fallback_reason + ")", "（切片降级：" + f.clip_fallback_reason + "）") : "");
+  }
+  if (!f.clip_action_mmss) return f.anchor_text || "";
+  const clipSpan = f.clip_action_mmss + (f.clip_confirm_mmss ? " → " + f.clip_confirm_mmss : "");
+  const dur = Math.round(Number(f.clip_duration_sec) || 0);
+  if (f.stitched_from_prior_video) {
+    return tr("📍 Clip " + clipSpan + " · Prior " + f.stitched_from_prior_video + " @" + f.prior_timestamp_mmss
+              + " → Current @" + f.source_confirm_mmss + " · " + dur + "s stitched",
+              "📍 片段 " + clipSpan + " · 前段 " + f.stitched_from_prior_video + " @" + f.prior_timestamp_mmss
+              + " → 本段 @" + f.source_confirm_mmss + " · 跨视频拼接 " + dur + " 秒");
+  }
+  const srcSpan = f.source_action_mmss + (f.source_confirm_mmss ? " → " + f.source_confirm_mmss : "");
+  if (f.clip_capped_at_60s) {
+    return tr("📍 Clip " + clipSpan + " · Source " + srcSpan + " · 60s cap — confirmation at source " + f.source_confirm_mmss + " (open full source video)",
+              "📍 片段 " + clipSpan + " · 原片 " + srcSpan + " · 60 秒封顶 — 确认时刻见原片 " + f.source_confirm_mmss);
+  }
+  const priorNote = f.origin_video_filename
+    ? tr(" · trigger in prior " + f.origin_video_filename + " @" + f.prior_timestamp_mmss,
+         " · 起因见前段 " + f.origin_video_filename + " @" + f.prior_timestamp_mmss)
+    : "";
+  return tr("📍 Clip " + clipSpan + " · Source " + srcSpan + " · " + dur + "s",
+            "📍 片段 " + clipSpan + " · 原片 " + srcSpan + " · " + dur + " 秒") + priorNote;
+}
+
+function anchorHtml(f) {
+  const t = anchorSummary(f);
+  return t ? '<div class="anchor-line mono">' + esc(t) + '</div>' : '';
+}
+
+function unvLinesHtml(f) {
+  const obs = f.unverified_observed || f.description || "";
+  const miss = f.unverified_missing || tr("Follow-up action not visible before the staff left the frame or the clip ended — check the full source / next video.",
+                                          "当事人离开画面或片段结束前未见后续动作——请调取完整原片 / 下一段视频核实。");
+  return '<div class="unv-lines">'
+    + '<span class="unv-l"><span class="unv-k">' + tr("👁️ Observed Key Moment: ", "👁️ 已观察到的关键动作：") + '</span>' + hl(obs) + '</span>'
+    + '<span class="unv-l"><span class="unv-k">' + tr("❓ Unseen Action to Verify: ", "❓ 待核实的未见动作：") + '</span>' + hl(miss) + '</span>'
+    + '</div>';
+}
+
 function cardHtml(f) {
   const st = stateOf(f.id);
   const isRed = f.severity === "RED_LINE";
@@ -3573,16 +4311,18 @@ function cardHtml(f) {
     +   '<div class="fallback"><span class="fb-ic">▣</span><span class="fb-code">' + esc(f.code) + ' · ' + esc(f.mmss) + '</span>'
     +     '<span>' + (hasFileId
             ? tr('Thumbnail blocked by Drive permissions<br />Click to view fix or play', '首帧不可用：Drive 无访问权限<br />点击查看修复方式')
-            : tr('Click to play 20s evidence clip', '点击播放 20 秒证据视频切片')) + '</span></div>'
+            : tr('Click to play evidence clip', '点击播放证据视频片段')) + '</span></div>'
     +   '<div class="scrim"></div>'
     +   '<div class="tl">'
-    +     (isRed ? '<span class="tag tag-solid-red">' + tr("RED LINE · 48h Fix", "红线 · 48h 必改") + '</span>'
-                 : '<span class="tag tag-solid-amber">' + tr("Standard Deviation", "一般偏差") + '</span>')
-    +     (unv ? '<span class="tag tag-solid-dark">' + tr("Unverified", "盲区待核") + '</span>' : '')
+    +     (unv
+            ? '<span class="tag tag-solid-amber-unv">' + tr("🟠 Pending Manual Check", "🟠 待人工确认") + '</span>'
+              + (isPendingUnv(f) ? '' : '<span class="tag tag-solid-dark">' + tr("✓ Confirmed by Supervisor", "✓ 督导已核实") + '</span>')
+            : (isRed ? '<span class="tag tag-solid-red">' + tr("RED LINE · 48h Fix", "红线 · 48h 必改") + '</span>'
+                     : '<span class="tag tag-solid-amber">' + tr("Standard Deviation", "一般偏差") + '</span>'))
     +   '</div>'
     +   '<div class="tr"><span class="tag tag-solid-dark">' + esc(f.rule_id) + '</span></div>'
     +   '<div class="play">▶</div>'
-    +   '<div class="bl"><span class="tag tag-solid-dark">' + tr("▶ 20s Evidence Clip", "▶ 20s 证据切片") + '</span></div>'
+    +   '<div class="bl"><span class="tag tag-solid-dark">' + clipLabel(f) + '</span></div>'
     +   '<div class="br"><span class="tag tag-solid-dark mono">' + esc(f.mmss)
     +     (f.osd_clock ? " · OSD " + esc(f.osd_clock) : "") + '</span></div>'
     + '</button>'
@@ -3596,6 +4336,11 @@ function cardHtml(f) {
     +     stateFlag(st.status)
     +   '</div>'
     +   '<h4>' + esc(fSubTitle(f)) + '</h4>'
+    +   anchorHtml(f)
+    +   (unv ? unvLinesHtml(f) : '')
+    +   (f.country_review_hint
+          ? '<div class="anchor-line muted" role="note">' + tr("🌏 Country review: ", "🌏 国别复核提示：") + esc(f.country_review_hint) + '</div>'
+          : '')
     +   '<p class="evid ' + (open ? "" : "clamp") + '" id="evid-' + f.id + '">' + hl(f.description) + '</p>'
     +   '<button class="more" onclick="toggleEvid(' + f.id + ')">' + (open ? tr("Collapse evidence", "收起证据描述") : tr("Expand full evidence", "展开完整证据描述")) + '</button>'
 
@@ -3659,11 +4404,12 @@ function renderSections() {
   renderToolbarCounts();
   syncChips();
 
-  const groups = groupData(visible);
+  const pendingUnv = visible.filter(isPendingUnv);
+  const groups = groupData(visible.filter(f => !isPendingUnv(f)));
   renderJump(groups);
   const host = document.getElementById("sections");
 
-  if (!groups.length) {
+  if (!groups.length && !pendingUnv.length) {
     host.innerHTML = '<div class="empty"><div class="ic">⌕</div><h3>' + tr("No findings match current filters", "当前筛选条件下没有事件") + '</h3>'
       + '<p>' + tr("Try relaxing the severity filter or clearing the search box.", "试着放宽严重等级，或清空搜索关键词。") + '</p>'
       + '<button class="btn" style="margin-top:16px" onclick="resetFilters()">' + tr("Reset All Filters", "重置全部筛选") + '</button></div>';
@@ -3695,7 +4441,21 @@ function renderSections() {
       + '</div>'
       + g.clauses.map(c => clauseHtml(c)).join("")
       + '</section>';
-  }).join("");
+  }).join("") + unvSectionHtml(pendingUnv);
+}
+
+function unvSectionHtml(list) {
+  /* Dedicated lower amber section: UNVERIFIED items not yet confirmed by a supervisor (design §3.6 F-23). */
+  if (!list.length) return "";
+  const sorted = list.slice().sort((a, b) => a.rule_id.localeCompare(b.rule_id) || a.sec_in_clip - b.sec_in_clip);
+  return '<section class="module unv-section" id="mod-UNV">'
+    + '<div class="unv-head">'
+    +   '<h2>' + tr("🟠 Pending Manual Check (" + list.length + ")", "🟠 待人工确认（" + list.length + " 项）") + '</h2>'
+    +   '<p>' + tr("The AI saw the trigger moment, but the required follow-up was not visible (staff left the frame or the clip ended). These items are NOT counted as violations and are excluded from the 48h notice until a supervisor confirms them. Each card links to the full 5-minute source video.",
+                   "AI 已看到触发动作，但当事人离开画面或片段结束导致后续动作不可见。以下事项不计入违规、不进入 48h 整改通知单，督导确认后方纳入。每张卡片均链接 5 分钟完整原视频。") + '</p>'
+    + '</div>'
+    + '<div class="card-grid">' + sorted.map(cardHtml).join("") + '</div>'
+    + '</section>';
 }
 
 function clauseHtml(c) {
@@ -3784,6 +4544,61 @@ function batchConfirm() {
 }
 
 /* ---------- Evidence Clip Modal ---------- */
+function capNote(f) {
+  /* Dynamic modal caption derived from the real clip anchors (no hard-coded clip window). */
+  if (isUnv(f) || f.full_source_video) {
+    const at = f.source_action_mmss || f.mmss;
+    return tr("Full 5-minute source video — jump to " + at + " to review the observed moment and the follow-up",
+              "5 分钟完整原视频 — 请跳转至 " + at + " 查看已观察动作及后续");
+  }
+  const dur = Math.round(Number(f.clip_duration_sec) || 0);
+  if (!f.clip_action_mmss || dur <= 0) {
+    return tr("Adaptive continuous evidence clip anchored around the detected action", "围绕检测动作自适应连续截取的证据视频片段");
+  }
+  if (f.stitched_from_prior_video) {
+    return tr(dur + "s stitched clip: trigger in " + f.stitched_from_prior_video + " @" + f.prior_timestamp_mmss + " → confirmed @" + f.source_confirm_mmss + " in this video",
+              dur + " 秒跨视频拼接片段：" + f.stitched_from_prior_video + " @" + f.prior_timestamp_mmss + " 触发 → 本段 @" + f.source_confirm_mmss + " 确认");
+  }
+  if (f.clip_capped_at_60s) {
+    return tr("60s capped clip: action @" + f.clip_action_mmss + " in clip (source " + f.source_action_mmss + "); confirmation at source " + f.source_confirm_mmss + " — open the full source video",
+              "60 秒封顶片段：片内 @" + f.clip_action_mmss + " 动作（原片 " + f.source_action_mmss + "）；确认时刻见原片 " + f.source_confirm_mmss);
+  }
+  return tr(dur + "s continuous clip: action @" + f.clip_action_mmss + (f.clip_confirm_mmss ? " → confirm @" + f.clip_confirm_mmss : "") + " in clip (source " + f.source_action_mmss + (f.source_confirm_mmss ? " → " + f.source_confirm_mmss : "") + ")",
+            dur + " 秒连续片段：片内 @" + f.clip_action_mmss + (f.clip_confirm_mmss ? " → @" + f.clip_confirm_mmss + " 确认" : "") + "（原片 " + f.source_action_mmss + (f.source_confirm_mmss ? " → " + f.source_confirm_mmss : "") + "）");
+}
+
+/* ---------- Video modal Drive links: evidence clip + 5m original source video ---------- */
+var activeSourceUrl = "";  // `var` + function declarations: applyI18n() may run before this line.
+var activeClipUrl = "";
+function isDriveUrl(u) { return /^https:\/\/drive\.google\.com\//i.test(String(u || "")); }
+function linkWithAuth(u) { return isDriveUrl(u) ? au(u, u.includes("?") ? "&" : "?") : u; }
+function clipVideoLabelEn(u) { return (!u || isDriveUrl(u)) ? "Evidence Clip (Drive) ↗" : "Evidence Clip ↗"; }
+function clipVideoLabelZh(u) { return (!u || isDriveUrl(u)) ? "Drive 观看证据切片 ↗" : "观看证据切片 ↗"; }
+function srcVideoLabelEn(u) { return (!u || isDriveUrl(u)) ? "5m Source Video (Drive) ↗" : "Original Video ↗"; }
+function srcVideoLabelZh(u) { return (!u || isDriveUrl(u)) ? "观看 5 分钟原始视频 ↗" : "观看原始视频 ↗"; }
+function modalDriveLinks(f) {
+  const clip = String((f && f.drive_url) || "");
+  const src = String((f && f.source_video_url) || "");
+  const fullSrc = !!(f && (f.full_source_video || isUnv(f)));
+  // No separate short clip exists when the row binds the full source video (UNVERIFIED / clip fallback).
+  const showClip = !!clip && !fullSrc && !(src && clip === src);
+  const source = src || (fullSrc ? clip : "");
+  return { clip: showClip ? clip : "", source: source };
+}
+function setModalDriveLinks(f) {
+  const links = modalDriveLinks(f);
+  const clipA = document.getElementById("mv-drive");
+  const srcA = document.getElementById("mv-source-drive");
+  activeSourceUrl = links.source;
+  activeClipUrl = links.clip;
+  if (links.clip) { clipA.href = linkWithAuth(links.clip); clipA.hidden = false; }
+  else { clipA.removeAttribute("href"); clipA.hidden = true; }
+  if (links.source) { srcA.href = linkWithAuth(links.source); srcA.hidden = false; }
+  else { srcA.removeAttribute("href"); srcA.hidden = true; }
+  srcA.textContent = tr(srcVideoLabelEn(links.source), srcVideoLabelZh(links.source));
+  clipA.textContent = tr(clipVideoLabelEn(links.clip), clipVideoLabelZh(links.clip));
+}
+
 function openVideo(id) {
   const f = F.find(x => x.id === id);
   if (!f) return;
@@ -3795,13 +4610,14 @@ function openVideo(id) {
   document.getElementById("mv-kicker").textContent =
     f.code + " · " + f.video_display + " · " + tr("Clause ", "条款 ") + f.rule_id;
   document.getElementById("mv-title").textContent = fSubTitle(f);
-  document.getElementById("mv-drive").href = f.drive_url;
+  setModalDriveLinks(f);
   document.getElementById("mv-iframe").src = PREVIEW(f);
   const nt = document.getElementById("mv-notice");
   nt.hidden = !(badThumbs.has(f.id) || badThumbs.size >= F.length);
   document.getElementById("mv-authuser").value = authUser === null ? "" : authUser;
   document.getElementById("mv-ts").textContent =
     tr("Clip ", "原片 ") + f.mmss + (f.osd_clock ? " | OSD " + f.osd_clock : "");
+  document.getElementById("mv-cap-note").textContent = capNote(f);
 
   const idx = visible.findIndex(x => x.id === id);
   document.getElementById("mv-prev").disabled = idx <= 0;
@@ -3813,7 +4629,7 @@ function openVideo(id) {
       '<div style="display:flex;gap:8px;flex-wrap:wrap">'
     +   (isRed ? '<span class="tag tag-red"><i class="dot dot-red"></i>' + tr("Red Line · 48h Fix", "红线 · 48h 必改") + '</span>'
                : '<span class="tag tag-amber"><i class="dot dot-amber"></i>' + tr("Standard Deviation", "一般操作偏差") + '</span>')
-    +   (f.disposition === "UNVERIFIED" ? '<span class="tag tag-slate">' + tr("Unverified", "盲区待核") + '</span>' : '')
+    +   (isUnv(f) ? '<span class="tag tag-amber-unv">' + tr("🟠 Pending Manual Check", "🟠 待人工确认") + '</span>' : '')
     +   '<span class="tag tag-slate">' + esc(f.staff_tag) + '</span>'
     +   '<span class="tag tag-slate mono">' + tr("Conf ", "置信度 ") + esc(f.confidence_pct) + '</span>'
     + '</div>'
@@ -3857,6 +4673,8 @@ function closeVideo() {
 }
 
 /* ---------- Rectification Notice ---------- */
+// Continuation lines of a multi-line observation (`① ...\n② ...`) align under the label's text.
+function indentCont(text, pad) { return String(text ?? "").replace(/\r?\n/g, "\n" + pad); }
 function noticeOne(f) {
   const st = stateOf(f.id);
   if (isZh()) {
@@ -3867,7 +4685,7 @@ function noticeOne(f) {
       "· 时段：" + f.video_display + " @ " + f.mmss + (f.osd_clock ? "（OSD " + f.osd_clock + "）" : ""),
       "· 人员：" + f.staff_tag,
       "· 条款：" + f.rule_id + " " + fSubTitle(f) + "（" + f.doc_ref + "）",
-      "· 事实：" + f.description,
+      "· 事实：" + indentCont(f.description, "  　　　"),
       "· 标准：" + fPass(f),
       "· 要求：" + (st.note || fAdvice(f)),
       "· 证据：" + f.drive_url
@@ -3880,7 +4698,7 @@ function noticeOne(f) {
     "· Timestamp: " + f.video_display + " @ " + f.mmss + (f.osd_clock ? " (OSD " + f.osd_clock + ")" : ""),
     "· Staff: " + f.staff_tag,
     "· SOP Clause: " + f.rule_id + " " + fSubTitle(f) + " (" + f.doc_ref + ")",
-    "· Observation: " + f.description,
+    "· Observation: " + indentCont(f.description, " ".repeat(15)),
     "· SOP Standard: " + fPass(f),
     "· Action Required: " + (st.note || fAdvice(f)),
     "· Evidence Clip: " + f.drive_url
@@ -3893,10 +4711,13 @@ function copyOne(id) {
 }
 
 function openReport() {
-  const active = F.filter(f => stateOf(f.id).status !== "DISMISSED");
+  /* R13-L-12: unconfirmed UNVERIFIED (Pending Manual Check) items never enter the 48h notice;
+     they are included only after a supervisor marks them CONFIRMED_VIOLATION. */
+  const active = F.filter(f => stateOf(f.id).status !== "DISMISSED" && !isPendingUnv(f));
   const red = active.filter(f => f.severity === "RED_LINE");
   const nor = active.filter(f => f.severity !== "RED_LINE");
-  const dismissed = F.length - active.length;
+  const dismissed = F.filter(f => stateOf(f.id).status === "DISMISSED").length;
+  const pendingUnvN = F.filter(f => isPendingUnv(f) && stateOf(f.id).status !== "DISMISSED").length;
   const pad = n => String(n).padStart(2, "0");
   const d = new Date();
   const stamp = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
@@ -3912,7 +4733,8 @@ function openReport() {
     L.push("判定依据：CHAGEE APAC Cloud Audit Parameters 2026 v1.0");
     L.push("生成时间：" + stamp);
     L.push("整改汇总：共 " + active.length + " 项（红线 " + red.length + " 项 · 一般偏差 " + nor.length + " 项）"
-      + (dismissed ? "；督导已排除误报 " + dismissed + " 项，不计入本单" : ""));
+      + (dismissed ? "；督导已排除误报 " + dismissed + " 项，不计入本单" : "")
+      + (pendingUnvN ? "；另有待人工确认 " + pendingUnvN + " 项未经督导核实，不计入本单" : ""));
     L.push("");
 
     const blockZh = (title, list, note) => {
@@ -3925,8 +4747,8 @@ function openReport() {
         L.push((i + 1) + ". [" + f.code + "] " + f.rule_id + " · " + fSubTitle(f));
         L.push("   时段：" + f.video_display + " @ " + f.mmss + (f.osd_clock ? "（OSD " + f.osd_clock + "）" : "")
           + "　人员：" + f.staff_tag + "　置信度：" + f.confidence_pct
-          + (f.disposition === "UNVERIFIED" ? "　【盲区待核，需调取后续录像】" : ""));
-        L.push("   事实：" + f.description);
+          + (isUnv(f) ? "　【待人工确认项·经督导核实纳入】" : ""));
+        L.push("   事实：" + indentCont(f.description, "   　　　"));
         L.push("   标准：" + fPass(f));
         L.push("   要求：" + (st.note || fAdvice(f)));
         L.push("   证据：" + f.drive_url);
@@ -3948,7 +4770,8 @@ function openReport() {
     L.push("SOP Baseline: CHAGEE APAC Cloud Audit Parameters 2026 v1.0");
     L.push("Generated At: " + stamp);
     L.push("Summary: " + active.length + " active item(s) (" + red.length + " Red Line · " + nor.length + " Standard Deviation)"
-      + (dismissed ? "; " + dismissed + " false positive(s) dismissed by supervisor and excluded" : ""));
+      + (dismissed ? "; " + dismissed + " false positive(s) dismissed by supervisor and excluded" : "")
+      + (pendingUnvN ? "; " + pendingUnvN + " pending manual check item(s) excluded until supervisor confirmation" : ""));
     L.push("");
 
     const blockEn = (title, list, note) => {
@@ -3961,8 +4784,8 @@ function openReport() {
         L.push((i + 1) + ". [" + f.code + "] " + f.rule_id + " · " + fSubTitle(f));
         L.push("   Time: " + f.video_display + " @ " + f.mmss + (f.osd_clock ? " (OSD " + f.osd_clock + ")" : "")
           + " | Staff: " + f.staff_tag + " | Confidence: " + f.confidence_pct
-          + (f.disposition === "UNVERIFIED" ? " [UNVERIFIED — Check Follow-Up Footage]" : ""));
-        L.push("   Observation: " + f.description);
+          + (isUnv(f) ? " [Pending Manual Check — Confirmed by Supervisor]" : ""));
+        L.push("   Observation: " + indentCont(f.description, " ".repeat(16)));
         L.push("   SOP Standard: " + fPass(f));
         L.push("   Action Required: " + (st.note || fAdvice(f)));
         L.push("   Evidence Clip: " + f.drive_url);
@@ -4297,9 +5120,11 @@ function exportXLSX() {
     + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
 
   const cnt = s => F.filter(f => stateOf(f.id).status === s).length;
-  const red = F.filter(f => f.severity === "RED_LINE");
-  const nor = F.filter(f => f.severity === "NORMAL");
-  const hitIds = [...new Set(F.map(f => f.rule_id))];
+  // Unconfirmed UNVERIFIED rows are Pending Manual Check, never Red-Line / Normal violations.
+  const formalF = F.filter(f => !isPendingUnv(f));
+  const red = formalF.filter(f => f.severity === "RED_LINE");
+  const nor = formalF.filter(f => f.severity === "NORMAL");
+  const hitIds = [...new Set(formalF.map(f => f.rule_id))];
   const tk = DATA.token_ledger;
   const sum = k => tk.reduce((a, r) => a + r[k], 0);
   const done = cnt("CONFIRMED_VIOLATION") + cnt("DISMISSED") + cnt("FOLLOWUP");
@@ -4320,7 +5145,7 @@ function exportXLSX() {
       ["检出事件总数", F.length],
       ["红线零容忍违规", red.length],
       ["一般操作偏差", nor.length],
-      ["盲区待核（UNVERIFIED）", F.filter(f => f.disposition === "UNVERIFIED").length],
+      ["待人工确认（Pending Manual Check）", F.filter(isPendingUnv).length],
       ["命中 SOP 条款数", hitIds.length],
       ["SOP 规则库总条数", DATA.sop_rules.length],
       ["涉事人员数", [...new Set(F.flatMap(f => f.staff_list || [f.staff_tag]))].length],
@@ -4347,7 +5172,7 @@ function exportXLSX() {
       ["Total Findings Detected", F.length],
       ["Red-Line Zero-Tolerance Violations", red.length],
       ["Standard SOP Deviations", nor.length],
-      ["Unverified Findings (UNVERIFIED)", F.filter(f => f.disposition === "UNVERIFIED").length],
+      ["Pending Manual Check (UNVERIFIED)", F.filter(isPendingUnv).length],
       ["Triggered SOP Clauses", hitIds.length],
       ["Total SOP Clauses in Catalog", DATA.sop_rules.length],
       ["Involved Staff Count", [...new Set(F.flatMap(f => f.staff_list || [f.staff_tag]))].length],
@@ -4383,7 +5208,7 @@ function exportXLSX() {
         f.video_short, f.mmss, f.osd_clock || "",
         fSubTitle(f), f.description,
         f.severity === "RED_LINE" ? tr("Red Line", "红线零容忍") : tr("Standard", "一般偏差"),
-        f.disposition === "UNVERIFIED" ? tr("Unverified", "盲区待核") : tr("Confirmed", "实锤"),
+        f.disposition === "UNVERIFIED" ? tr("Pending Manual Check", "待人工确认") : tr("Confirmed", "实锤"),
         f.confidence_pct,
         fPass(f), fFail(f), fAdvice(f),
         statusLabel(st.status), st.note || "", f.drive_url
@@ -4628,7 +5453,9 @@ REVIEW_PROGRESS_COMPLETED = "COMPLETED"
 REVIEW_PROGRESS_NA = "NA"
 REVIEW_PROGRESS_UNKNOWN = "UNKNOWN"
 
-HOME_MAX_JOBS = 200
+# M5 (EC-1 / F-17): a 60-store daily batch produces 1,800 jobs/month; the home folds them per batch.
+HOME_MAX_JOBS = 2000
+HOME_MAX_BATCH_NAME_READS = 40
 HOME_MAX_EVAL_TASKS = 50
 HOME_MAX_SHEET_PROBES = 15
 HOME_SHEET_PROBE_CONCURRENCY = 4
@@ -4683,7 +5510,11 @@ async def _probe_review_counts(gateway: Any, job: AuditJob) -> Optional[Tuple[in
     except Exception as exc:  # noqa: BLE001 - homepage stays usable when one Sheet is unreadable
         logger.debug("Homepage review-progress probe failed for %s: %s", job.job_id, exc)
         return None
-    rows = [r for r in (tab1_rows or []) if len(r) > 0 and str(r[0]).strip() == job.job_id] or list(
+    rows = [
+        r
+        for r in (tab1_rows or [])
+        if len(r) > 0 and normalise_sheet_audit_id(r[0], expected_audit_id=job.job_id) == job.job_id
+    ] or list(
         tab1_rows or []
     )
     total = len(rows)
@@ -4795,7 +5626,18 @@ async def load_portal_home_payload(
     # 2. Audit jobs (GE + scheduled). The job store only re-downloads job files whose GCS
     #    generation changed since the last call, so steady-state cost is one GCS list request.
     jobs: List[AuditJob] = []
-    if job_store is not None and callable(getattr(job_store, "list_all_jobs", None)):
+    summary_lister = getattr(job_store, "list_all_job_summaries", None) if job_store is not None else None
+    if (
+        callable(summary_lister)
+        and isinstance(job_store, UserScopedJobStore)
+        and "list_all_jobs" not in vars(job_store)  # a patched listing (tests / adapters) keeps precedence
+    ):
+        # Live GCS: rendered from `objects.list` custom metadata only (0 per-job JSON downloads).
+        try:
+            jobs = await summary_lister(limit=HOME_MAX_JOBS)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Homepage job summary listing failed: %s", exc)
+    elif job_store is not None and callable(getattr(job_store, "list_all_jobs", None)):
         try:
             jobs = await job_store.list_all_jobs(limit=HOME_MAX_JOBS)
         except Exception as exc:  # noqa: BLE001
@@ -4845,7 +5687,7 @@ async def load_portal_home_payload(
     for j in jobs:
         if j.state.value.upper() != "DONE":
             continue
-        if int(j.violations_found or 0) == 0 and not j.report_sheet_url:
+        if int(j.violations_found or 0) == 0 and int(getattr(j, "unverified_count", 0) or 0) == 0 and not j.report_sheet_url:
             counts[j.job_id] = (0, 0)
             sources[j.job_id] = "final"
             continue
@@ -4858,11 +5700,23 @@ async def load_portal_home_payload(
             sources[j.job_id] = "recorded"
     t_mark = _lap("review_status", t_mark)
 
+    # 5b. Batch rule names for the folded batch rows (visible batches only, bounded reads).
+    batch_names: Dict[str, str] = {}
+    for bid in list(dict.fromkeys(j.batch_id for j in jobs if j.batch_id))[:HOME_MAX_BATCH_NAME_READS]:
+        try:
+            raw_b, _ = await asyncio.to_thread(state_store.read_text_with_generation, state_store.batch_key(bid))
+            if raw_b:
+                batch_names[bid] = str((json.loads(raw_b) or {}).get("rule_name") or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Homepage batch name lookup failed for %s: %s", bid, exc)
+    t_mark = _lap("batch_names", t_mark)
+
     # 6. Rows.
     tasks: List[Dict[str, Any]] = []
     for j in jobs:
         state = j.state.value.upper()
         reviewed, total = counts.get(j.job_id, (None, None))  # type: ignore[assignment]
+        j_viol, j_unv, j_red = job_split_counts(j)
         if j.batch_id:
             portal_link = build_portal_url(batch_id=j.batch_id, store_job_id=j.job_id, base_url="")
         else:
@@ -4875,15 +5729,13 @@ async def load_portal_home_payload(
                 "folder_name": j.folder_name or (j.folder_id[:12] if j.folder_id else ""),
                 "folder_title": j.folder_name or j.folder_id or "",
                 "folder_url": _folder_url_for(j.folder_id),
-                "video_count": (
-                    j.preflight_report.planned_segments_count
-                    if j.preflight_report is not None
-                    else len(j.completed_segments)
-                ),
+                "video_count": j.planned_segments_count,
                 "sop_scope": _job_sop_scope(j),
                 "model_version": j.active_model_version or "",
                 "state": state,
-                "violations_found": int(j.violations_found or 0),
+                "violations_found": j_viol,
+                "unverified_count": j_unv,
+                "red_line_count": j_red,
                 "result_text": "",
                 "review_progress_status": compute_review_progress_status(state, reviewed, total),
                 "review_source": sources.get(j.job_id, "none"),
@@ -4897,6 +5749,12 @@ async def load_portal_home_payload(
                 "portal_url": portal_link,
                 "sheet_url": j.report_sheet_url or "",
                 "error_message": (j.error_message or "")[:300],
+                "country_code": str(getattr(j, "country_code", "") or ""),
+                "matched_country_folder": str(getattr(j, "matched_country_folder", "") or ""),
+                "batch_rule_name": batch_names.get(j.batch_id, "") if j.batch_id else "",
+                "batch_portal_url": (
+                    build_portal_url(batch_id=j.batch_id, base_url="") if j.batch_id else ""
+                ),
             }
         )
     for t in eval_tasks:
@@ -4992,7 +5850,7 @@ async def load_portal_home_review_status(
         if j.state.value.upper() != "DONE":
             results[jid] = (None, None)
             continue
-        if int(j.violations_found or 0) == 0 and not j.report_sheet_url:
+        if int(j.violations_found or 0) == 0 and int(getattr(j, "unverified_count", 0) or 0) == 0 and not j.report_sheet_url:
             results[jid] = (0, 0)
             continue
         hit = _JOB_REVIEW_PROGRESS_CACHE.get(jid)
@@ -5187,14 +6045,15 @@ const TYPE_CLS = { GE: "t-ge", SCHEDULED: "t-sch", GOLDEN_EVAL: "t-gold" };
 function stateLabel(s) {
   const m = {
     RUNNING: tr("Running", "执行中"), PROBING: tr("Pre-checking", "预检中"), READY: tr("Awaiting Confirm", "待确认"),
-    DONE: tr("Succeeded", "成功"), FAILED: tr("Failed", "失败"), REJECTED: tr("Pre-check Blocked", "预检拦截")
+    DONE: tr("Succeeded", "成功"), FAILED: tr("Failed", "失败"), REJECTED: tr("Pre-check Blocked", "预检拦截"),
+    QUEUED: tr("Queued", "排队中"), DISPATCHING: tr("Dispatching", "派发中")
   };
   return (m[s] || s || "—") + " · " + (s || "");
 }
 function stateCls(s) {
   if (s === "DONE") return "s-done";
   if (s === "FAILED" || s === "REJECTED") return "s-fail";
-  if (s === "RUNNING" || s === "PROBING") return "s-run";
+  if (s === "RUNNING" || s === "PROBING" || s === "DISPATCHING") return "s-run";
   return "s-other";
 }
 const REVIEW_LABEL = {
@@ -5279,17 +6138,25 @@ function matches(t) {
   if (to !== null && t.created_at >= to + 86400) return false;
   const q = g("f-q").trim().toLowerCase();
   if (q) {
-    const hay = [t.task_id, t.batch_id, t.folder_name, t.sop_scope, t.model_version, t.initiator, t.result_text].join(" ").toLowerCase();
+    const hay = [t.task_id, t.batch_id, t.folder_name, t.sop_scope, t.model_version, t.initiator, t.result_text, t.country_code, t.matched_country_folder].join(" ").toLowerCase();
     if (!hay.includes(q)) return false;
   }
   return true;
 }
 
+function countryBadge(t) {
+  if (!t || !t.country_code) return "";
+  const seg = t.matched_country_folder || "";
+  return '<div class="muted" title="' + esc("Active Rule Profile: " + t.country_code + (seg ? " (Matched folder: " + seg + ")" : "")) + '">'
+    + '🌏 ' + esc(t.country_code) + (seg ? ' · ' + esc(seg) : '') + '</div>';
+}
 function resultCell(t) {
   if (t.task_type === "GOLDEN_EVAL") return esc(t.result_text || "—");
   if (t.state !== "DONE") return t.error_message ? '<div class="err">' + esc(t.error_message) + '</div>' : "—";
   const n = t.violations_found || 0;
-  return n ? ('<b style="color:var(--red)">' + n + '</b> ' + tr("finding(s)", "项疑似违规")) : tr("✓ No violations", "✓ 未检出违规");
+  const u = t.unverified_count || 0;
+  const pend = u ? ' <span style="color:#b45309">' + tr("· 🟠 Pending Manual Check: " + u, "· 🟠 待人工确认 " + u + " 项") + '</span>' : "";
+  return (n ? ('<b style="color:var(--red)">' + n + '</b> ' + tr("violation(s)", "项违规")) : tr("✓ No violations", "✓ 未检出违规")) + pend;
 }
 
 function reviewCell(t) {
@@ -5299,11 +6166,73 @@ function reviewCell(t) {
   return '<span class="tag ' + (REVIEW_CLS[k] || "r-na") + '">' + esc((REVIEW_LABEL[k] || REVIEW_LABEL.NA)()) + '</span>' + extra;
 }
 
+/* M5 (F-17 / G15): visible scheduled store rows sharing one batch_id fold into ONE expandable batch row
+   (IAP visibility is already applied server-side before folding). Pagination counts folded entries. */
+const expandedBatches = new Set();
+function toggleBatch(bid) {
+  if (expandedBatches.has(bid)) expandedBatches.delete(bid); else expandedBatches.add(bid);
+  render();
+  return false;
+}
+function foldRows(rows) {
+  const out = [];
+  const groups = {};
+  rows.forEach(t => {
+    if (t.batch_id && t.task_type === "SCHEDULED") {
+      let g = groups[t.batch_id];
+      if (!g) {
+        g = { is_batch: true, batch_id: t.batch_id, children: [] };
+        groups[t.batch_id] = g;
+        out.push(g);
+      }
+      g.children.push(t);
+    } else {
+      out.push(t);
+    }
+  });
+  return out;
+}
+function batchRowHtml(g) {
+  const ch = g.children;
+  const cnt = st => ch.filter(t => t.state === st).length;
+  const done = cnt("DONE"), run = cnt("RUNNING") + cnt("DISPATCHING"), queued = cnt("QUEUED");
+  const failed = cnt("FAILED") + cnt("REJECTED");
+  const viol = ch.reduce((a, t) => a + (Number(t.violations_found) || 0), 0);
+  const unv = ch.reduce((a, t) => a + (Number(t.unverified_count) || 0), 0);
+  const red = ch.reduce((a, t) => a + (Number(t.red_line_count) || 0), 0);
+  const first = ch[0] || {};
+  const name = first.batch_rule_name || "";
+  const open = expandedBatches.has(g.batch_id);
+  const portal = safeUrl(first.batch_portal_url || first.portal_url);
+  const created = ch.reduce((a, t) => Math.min(a, Number(t.created_at) || a), Number(first.created_at) || 0);
+  const overall = queued || run ? (run ? "RUNNING" : "QUEUED") : (failed && !done ? "FAILED" : "DONE");
+  return '<tr class="batch-row' + (open ? ' is-open' : '') + '" data-batch="' + esc(g.batch_id) + '">'
+    + '<td><div class="mono"><a href="#" onclick="return toggleBatch(\'' + esc(g.batch_id) + '\')">' + (open ? "▼" : "▶") + ' <b>' + esc(g.batch_id) + '</b></a></div>'
+    + (name ? '<div class="muted">' + esc(name) + '</div>' : '') + '</td>'
+    + '<td><span class="tag t-sch">' + esc(TYPE_LABEL.SCHEDULED()) + '</span></td>'
+    + '<td><span class="fname">' + esc(tr(ch.length + " store(s)", ch.length + " 家门店")) + '</span></td>'
+    + '<td class="mono">' + ch.reduce((a, t) => a + (Number(t.video_count) || 0), 0) + tr(" clips", " 段") + '</td>'
+    + '<td><div>' + esc(first.sop_scope || "—") + '</div><div class="muted mono">' + esc(first.model_version || "") + '</div></td>'
+    + '<td><span class="tag ' + stateCls(overall) + '">' + esc(stateLabel(overall)) + '</span>'
+    + '<div class="muted">' + esc(tr("✅ " + done + " · ⏳ " + run + " · 🕒 Queued " + queued + " · ❌ " + failed,
+                                    "✅ " + done + " · ⏳ " + run + " · 🕒 排队 " + queued + " · ❌ " + failed)) + '</div></td>'
+    + '<td>' + (viol ? ('<b style="color:var(--red)">' + viol + '</b> ' + tr("violation(s)", "项违规")) : tr("✓ No violations", "✓ 未检出违规"))
+    + (red ? ' <span style="color:var(--red)">· 🔴 ' + red + '</span>' : '')
+    + (unv ? ' <span style="color:#b45309">' + tr("· 🟠 Pending Manual Check: " + unv, "· 🟠 待人工确认 " + unv + " 项") + '</span>' : '') + '</td>'
+    + '<td>—</td>'
+    + '<td class="mono">' + esc(first.initiator || "—") + '</td>'
+    + '<td class="mono"><div>' + esc(first.created_at_sgt || "—") + '</div></td>'
+    + '<td><div class="acts">'
+    + (portal ? '<a class="btn btn-red" href="' + esc(portal) + '">' + tr("🖥️ Open Batch Workbench", "🖥️ 进入批次复核台") + '</a>' : '')
+    + '<a class="btn" href="#" onclick="return toggleBatch(\'' + esc(g.batch_id) + '\')">' + (open ? tr("Collapse", "收起") : tr("Expand stores", "展开门店")) + '</a>'
+    + '</div></td></tr>';
+}
 function render() {
   const rows = (DATA.tasks || []).filter(matches);
   document.getElementById("count").textContent = tr(rows.length + " task(s)", "共 " + rows.length + " 个任务");
   const tb = document.getElementById("tbody");
-  const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+  const entries = foldRows(rows);
+  const pages = Math.max(1, Math.ceil(entries.length / PAGE_SIZE));
   if (page > pages) page = pages;
   if (page < 1) page = 1;
   document.getElementById("pg-info").textContent = tr("Page " + page + " / " + pages, "第 " + page + " / " + pages + " 页");
@@ -5313,15 +6242,20 @@ function render() {
     tb.innerHTML = '<tr><td colspan="11"><div class="empty">' + tr("No tasks match the current filters.", "当前筛选条件下没有任务。") + '</div></td></tr>';
     return;
   }
-  const pageRows = rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  tb.innerHTML = pageRows.map(t => {
+  const pageEntries = entries.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const pageRows = [];
+  const rowHtml = (t, childOf) => {
     const portal = safeUrl(t.portal_url), sheet = safeUrl(t.sheet_url), folder = safeUrl(t.folder_url);
-    return '<tr>'
+    const open = childOf && expandedBatches.has(childOf);
+    const trOpen = childOf
+      ? '<tr class="batch-child' + (open ? ' is-open' : '') + '" data-parent-batch="' + esc(childOf) + '"' + (open ? '' : ' hidden') + '>'
+      : '<tr>';
+    return trOpen
       + '<td><div class="mono"><b>' + esc(t.task_id) + '</b></div>' + (t.batch_id ? '<div class="muted mono">' + tr("Batch ", "批次 ") + esc(t.batch_id) + '</div>' : '') + '</td>'
       + '<td><span class="tag ' + (TYPE_CLS[t.task_type] || "t-sch") + '">' + esc((TYPE_LABEL[t.task_type] || (() => t.task_type))()) + '</span></td>'
       + '<td>' + (folder
           ? '<a href="' + esc(folder) + '" target="_blank" rel="noopener" title="' + esc(t.folder_title || t.folder_name || "") + '"><span class="fname">' + esc(t.folder_name || "—") + '</span> ↗</a>'
-          : '<span class="fname" title="' + esc(t.folder_title || t.folder_name || "") + '">' + esc(t.folder_name || "—") + '</span>') + '</td>'
+          : '<span class="fname" title="' + esc(t.folder_title || t.folder_name || "") + '">' + esc(t.folder_name || "—") + '</span>') + countryBadge(t) + '</td>'
       + '<td class="mono">' + (t.video_count === null || t.video_count === undefined ? "—" : esc(t.video_count) + tr(" clips", " 段")) + '</td>'
       + '<td><div>' + esc(t.sop_scope || "—") + '</div><div class="muted mono">' + esc(t.model_version || "") + '</div></td>'
       + '<td><span class="tag ' + stateCls(t.state) + '">' + esc(stateLabel(t.state)) + '</span></td>'
@@ -5334,6 +6268,11 @@ function render() {
       +   (sheet ? '<a class="btn" href="' + esc(sheet) + '" target="_blank" rel="noopener">' + tr("📊 Result Sheet ↗", "📊 结果 Sheet ↗") + '</a>' : '')
       + '</div></td>'
       + '</tr>';
+  };
+  tb.innerHTML = pageEntries.map(e => {
+    if (!e.is_batch) { pageRows.push(e); return rowHtml(e, ""); }
+    if (expandedBatches.has(e.batch_id)) e.children.forEach(c => pageRows.push(c));
+    return batchRowHtml(e) + e.children.map(c => rowHtml(c, e.batch_id)).join("");
   }).join("");
   loadReviewStatus(pageRows);
 }
@@ -5341,6 +6280,7 @@ function render() {
 /* Supervisor review status is filled in asynchronously for the rows on the current page only:
    the table renders immediately, then each cell updates in place when the server answers. */
 const PAGE_SIZE = 20;
+const REVIEW_STATUS_CHUNK = __REVIEW_STATUS_CHUNK__;
 let page = 1;
 const reviewLoaded = new Set();
 function gotoPage(p) { page = p; render(); window.scrollTo({ top: document.getElementById("thead").offsetTop - 80, behavior: "smooth" }); }
@@ -5351,6 +6291,12 @@ async function loadReviewStatus(pageRows) {
     .map(t => t.task_id);
   if (!ids.length) return;
   ids.forEach(id => reviewLoaded.add(id));
+  /* The server answers at most HOME_REVIEW_STATUS_MAX_IDS ids per call: an expanded 60-store batch is chunked. */
+  for (let i = 0; i < ids.length; i += REVIEW_STATUS_CHUNK) {
+    await loadReviewStatusChunk(ids.slice(i, i + REVIEW_STATUS_CHUNK));
+  }
+}
+async function loadReviewStatusChunk(ids) {
   try {
     const resp = await fetch("/api/portal/home/review-status?ids=" + encodeURIComponent(ids.join(",")), { cache: "no-store" });
     if (!resp.ok) throw new Error("HTTP " + resp.status);
@@ -5406,4 +6352,6 @@ applyLang(); buildFilters(); renderLinks(); render();
 def render_portal_home_html(payload: Dict[str, Any]) -> str:
     """Renders the unified `/portal` homepage (quick links + filterable task list)."""
     home_json = json.dumps(payload, ensure_ascii=False).replace("</", r"<\/")
-    return _PORTAL_HOME_HTML_TEMPLATE.replace("__HOME_JSON__", home_json)
+    return _PORTAL_HOME_HTML_TEMPLATE.replace("__HOME_JSON__", home_json).replace(
+        "__REVIEW_STATUS_CHUNK__", str(int(HOME_REVIEW_STATUS_MAX_IDS))
+    )

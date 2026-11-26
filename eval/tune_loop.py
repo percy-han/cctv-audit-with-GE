@@ -7,7 +7,7 @@ Enforces:
      kernel (temporal calibration, multi-person tracking, tool/reagent state persistence,
      self-audit checklist). Strictly domain-generic (rejects appliance/brand/golden-label nouns).
    - Layer 2 (`DEFAULT_CHAGEE_V25_RULES` / Master SOP Sheet `Prompt_v2.6_rNN` tab): 24 structured
-     SOP rules (`A1..D5`), serialized to 9-column Sheet rows (`A1:I25`) with per-rule and total
+     SOP rules (`A1..D5`), serialized to 10-column Sheet rows (`A1:J25`) with per-rule and total
      character budgets.
 2. Single-layer mutation discipline: never mutate Layer 1 and Layer 2 in the same candidate round.
 3. Immutable append-only round snapshots under `eval/rounds/rNN/` + Master SOP Sheet tab archival
@@ -46,6 +46,7 @@ from cctv_audit.prompt_manager import (  # noqa: E402
     DEFAULT_CHAGEE_V25_RULES,
     DEFAULT_LAYER1_TEMPLATE,
     SopRuleItem,
+    _parse_merge_window_cell,
     parse_rules_from_sheet_rows,
     render_v25_system_instruction,
     rules_to_sheet_rows,
@@ -316,7 +317,7 @@ def validate_layer2_rules(
     sheet_rows = rules_to_sheet_rows(list(rules))
     roundtripped = parse_rules_from_sheet_rows(sheet_rows)
     if roundtripped != list(rules):
-        errors.append("Layer 2 rules failed lossless 9-column Sheet row round-trip verification.")
+        errors.append("Layer 2 rules failed lossless 10-column Sheet row round-trip verification.")
 
     return errors
 
@@ -363,6 +364,7 @@ def deserialize_rules_json(data: Sequence[dict[str, Any]]) -> list[SopRuleItem]:
             check_instruction=str(item["check_instruction"]),
             pass_criteria=str(item.get("pass_criteria", "")),
             fail_criteria=str(item.get("fail_criteria", "")),
+            merge_window_sec=_parse_merge_window_cell(item.get("merge_window_sec", 0), str(item["rule_id"])),
         )
         for item in data
     ]

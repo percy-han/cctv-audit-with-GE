@@ -1935,8 +1935,8 @@ def test_migrate_tab2_rows_and_build_master_sheet_validations() -> None:
         ]
     }
     reqs = build_master_sheet_validation_requests(fake_meta)
-    # 2 on Tab0 + 3 on Prompt_v2.5 + 7 on Tab2 (1 repeatCell + 6 setDataValidation) = 12 requests
-    assert len(reqs) == 12
+    # 2 on Tab0 + 3 on Prompt_v2.5 + 8 on Tab2 (1 repeatCell + 7 setDataValidation incl. Col J 1..50) = 13 requests
+    assert len(reqs) == 13
 
 
 def test_preflight_rejected_store_preserves_error_message_in_batch_and_portal(

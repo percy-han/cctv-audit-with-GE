@@ -15,6 +15,8 @@
 5. [日常维护](#5-日常维护)
 6. [附录](#6-附录)
 
+> 🔄 **已经在用 v1.x（10 月底版本）的存量环境升级到 v2.0**：请直接按 [`docs/UPGRADE_GUIDE.md`](UPGRADE_GUIDE.md)（存量环境平滑无损升级手册）从上到下执行，不需要看本手册的部署章节。
+
 ---
 
 ## 1. 部署必读红线与架构约束
@@ -495,10 +497,10 @@ terraform output gemini_enterprise_console_url
   --update-tfvars
 ```
 
-**方式二（推荐：客户自己在 `📁 cctv-audit/SOP/` 下新建空白 Google Sheet，再用脚本一键灌入 6 个标准页签）**
+**方式二（推荐：客户自己在 `📁 cctv-audit/SOP/` 下新建空白 Google Sheet，再用脚本一键灌入 7 个标准页签）**
 如果客户希望总控表的**文件所有者（Owner）是客户自己的管理员账号**而不是机器人账号：
 1. 客户在已共享给机器人的 `📁 cctv-audit/SOP/` 文件夹内，右键点击 **新建 → Google 表格（Google Sheets）**，复制浏览器地址栏里的表格链接；
-2. 执行以下命令灌入全部 6 个标准页签、下拉菜单校验，并自动把表格 ID 写回 `<env>.tfvars`：
+2. 执行以下命令灌入全部 7 个标准页签、下拉菜单校验，并自动把表格 ID 写回 `<env>.tfvars`：
    ```bash
    .venv/bin/python scripts/init_sop_sheet.py \
      --tfvars <env>.tfvars \
@@ -513,7 +515,7 @@ terraform output gemini_enterprise_console_url
 
 参数说明：
 - `--parent-folder`：配合 `--create-sheet` 使用，支持直接传 Google Drive 文件夹完整 URL（`https://drive.google.com/drive/folders/...`）或文件夹 ID，把新建的总控表直接放进该目录。
-- `--sheet-id`：针对已建好的空白或已有 Google Sheet（支持完整 URL 或 Sheet ID），配合 `--overwrite` 写入全部 6 个标准页签。
+- `--sheet-id`：针对已建好的空白或已有 Google Sheet（支持完整 URL 或 Sheet ID），配合 `--overwrite` 写入全部 7 个标准页签。对**已在使用中的总控表**刷新规则时再加 `--preserve-config-tabs`：`Tab2`–`Tab5` 的数据行、`Prompt_v1.1_Standard` 里的草稿规则和 `Tab0` 里选好的版本都会保留（见 [`UPGRADE_GUIDE.md`](UPGRADE_GUIDE.md) Step 5）。
 - `--share-with`：可传 `user:<邮箱>`、`group:<群组邮箱>` 或 `domain:<域名>`（可重复传多个），自动授予编辑者（Writer）权限。
 - `--update-tfvars`：自动把目标 Google Sheet ID 写回 `<env>.tfvars` 的 `master_prompt_sheet_id = "<SheetID>"`。
 
@@ -522,11 +524,12 @@ terraform output gemini_enterprise_console_url
 | 页签 | 用途 |
 | :--- | :--- |
 | `Tab0_Version_Control` | 版本开关：`Active_Prompt_Version`（生效的规则页签名，默认 `Prompt_v1.0_Standard`）、`Active_Model_Version`、`Fallback_Model_Version`，D 列 `Candidates` 是候选列表 |
-| `Prompt_v1.0_Standard` | 当前生产 SOP 规则（每行一条，9 列：`rule_id`、`name`、`category`、`severity`、`detection_type`、`requires_full_context`、`check_instruction`、`pass_criteria`、`fail_criteria`） |
-| `Prompt_v1.1_Standard` | 空白候选规则占位页签（仅含 9 列表头），供业务后续迭代新版本 SOP 或在 `Tab3_Golden_Eval` 做对比测评时粘贴使用 |
+| `Prompt_v1.0_Standard` | 当前生产 SOP 规则（24 条，每行一条，10 列：`rule_id`、`name`、`category`、`severity`、`detection_type`、`requires_full_context`、`check_instruction`、`pass_criteria`、`fail_criteria`、`merge_window_sec`；J 列可留空，旧的 9 列页签照样能读） |
+| `Prompt_v1.1_Standard` | 空白候选规则占位页签（仅含 10 列表头），供业务后续迭代新版本 SOP 或在 `Tab3_Golden_Eval` 做对比测评时粘贴使用 |
 | `Tab2_Scheduled_Jobs` | 定时巡检规则（见 4.2） |
 | `Tab3_Golden_Eval` | 黄金集测评触发（见 4.5） |
 | `Tab4_Spot_Check` | 专项抽检 / 新 SOP 测试（见 4.3） |
+| `Tab5_Country_Overrides` | 跨国差异化豁免（见 4.7），默认带 `SG`、`MY` 两行 `PAUSED` 示例，不改就不生效 |
 
 > 程序也认旧的中文页签名（如 `Tab0_版本总控与回滚开关`、`Tab2_定时巡检配置表`），但新建请用上表的英文名，**不要改页签名和表头**。
 
@@ -737,6 +740,7 @@ GE 新会话首页的两组 Prompt chips：
 | G | `Supervisor_Email` | 必填，负责督导邮箱，通知里 `@` 他 |
 | H | `Enabled` | `ENABLED` 生效 / `PAUSED` 暂停 |
 | I | `Last_Run_Status` | **系统回写，不要手填**。每次触发 / 完成写状态摘要；配置错了会写 `❌` 加原因 |
+| J | `Max_Concurrent_Stores` | 可选，这条规则同时跑几家门店，`1`–`50` 的整数，留空 = `10`。所有规则加起来还受 tfvars `scheduled_max_concurrent_stores_total`（默认 20）限制 |
 
 **运行机制**（要点）：
 
@@ -744,12 +748,14 @@ GE 新会话首页的两组 Prompt chips：
 - 每个视频有独立的处理账本，已成功稽核的视频不会重复扣费；低于 720P 的视频单独跳过，不影响同目录其他视频。
 - 同一门店每天的新结果追加到该店原来的报告表里，不会每天新建一张表。
 - 开了 Chat 通知：批次开始推一张卡片，所有门店跑完推一张汇总卡片（带多门店复核 Dashboard 按钮）。
+- 门店多时按 J 列 `Max_Concurrent_Stores` 分批派发，同一批次只发一条汇总通知。
+- 旧总控表 D 列表头还是 `Trigger_Hour_UTC` 时，系统按 UTC 理解并自动换算成新加坡时间（触发时刻不变），见 [`UPGRADE_GUIDE.md`](UPGRADE_GUIDE.md)。
 
 ### 4.3 特定 SOP 专项抽检 / 新 SOP 测试（`Tab4_Spot_Check`）
 
 适合：只想查某几条规则；或者新写了一条 SOP，正式合入前先拿真实视频试。
 
-1. 在总控表 `Tab4_Spot_Check` 里放要测的规则（表头和正式规则页签一样 9 列；可以从 `Prompt_v1.0_Standard` 复制行过来，或新写）。
+1. 在总控表 `Tab4_Spot_Check` 里放要测的规则（表头和正式规则页签一样 10 列，J 列 `merge_window_sec` 可留空；可以从 `Prompt_v1.0_Standard` 复制行过来，或新写）。
 2. 在 GE 进入稽核 Agent，点 Prompt chip **`[Spot-Check Tab4 Only (Non-Full)] Please audit store videos: `**，粘贴门店文件夹链接。
 3. 预检顶部会出现黄色提示 `⚠️ [Targeted Spot-Check / New SOP Test Mode (Non-Full Audit)]`，列出本次只查哪几条。点错了就别确认，改用全量提示语重发。`Tab4_Spot_Check` 为空时预检直接拦截，0 Token。
 4. 回复 `Confirm and start`。
@@ -860,11 +866,30 @@ GE 新会话首页的两组 Prompt chips：
 - **新模型**：把模型名加到 `Tab0` 的 D 列 `Candidates`（用 `|` 分隔），下一个 15 分钟刻度后会出现在下拉和 `Tab3` 的 `Model_Version` 里。系统扫描到新模型时也只会追加到候选列表（`Candidate_Models_Discovered`），**绝不自动切换**生效模型。
 - 新模型 / 新规则建议先用 4.5 测评或 4.3 专项抽检验证，再改 `Tab0`。
 
+### 4.7 跨国差异化豁免（`Tab5_Country_Overrides`）
+
+按门店视频所在的 Drive 目录名（含上级目录）识别国家，对该国门店放宽部分规则。每行一个国家：
+
+| 列 | 表头 | 怎么填 |
+| :-: | :--- | :--- |
+| A | `Country_Code` | 国家代码，如 `SG`、`MY` |
+| B | `Folder_Keywords` | 逗号分隔的关键词，和目录名匹配（不区分大小写，支持中文），例如 `singapore, sg, 新加坡` |
+| C | `Exempt_Items` | 豁免项：`MASK`（口罩）、`GLOVES`（手套）；豁免手套后，徒手接触即食食材从红线降为普通项 |
+| D | `Disabled_Rule_IDs` | 该国不检查的规则编号，逗号分隔，可空 |
+| E | `Extra_Prompt_Note` | 给模型的补充说明，可空 |
+| F | `Enabled` | `ENABLED` 生效 / `PAUSED` 不生效（默认示例都是 `PAUSED`） |
+
+- 改完最多 5 分钟后的新任务按新配置跑，不用重新部署。
+- 同一级目录名同时命中两个国家的关键词时，这一单不做任何国家豁免，并在日志里告警。
+- 交叉污染等零容忍红线（例如碰地面后不洗手直接碰食材）不会被豁免或降级。
+
 ---
 
 ## 5. 日常维护
 
 ### 5.1 升级到新版本
+
+> 🔄 **从 v1.x 升级到 v2.0**：请按 [`docs/UPGRADE_GUIDE.md`](UPGRADE_GUIDE.md) 从上到下执行（含在线 SOP 总控表的无损升级）。下面是以后小版本升级的通用步骤。
 
 ```bash
 cd cctv-audit-with-GE
@@ -1066,7 +1091,8 @@ gcloud storage rm -r gs://<PROJECT_ID>-tfstate/<p>/
 | `eval_results_folder_id` | | `""` | 命令行测评的报告目录（Drive 文件夹裸 ID）；`Tab3` 每行自带目录时不需要 |
 | `eval_golden_uri` | | `""` | 命令行测评黄金集 `.jsonl`（与下一项二选一） |
 | `eval_golden_sheet_id` | | `""` | 命令行测评用的标注表 ID（与上一项二选一） |
-| `scheduler_time_zone` | | `Etc/UTC` | Scheduler 显示时区和测评报告文件名时间戳的时区（`Tab2` 触发时间始终按 UTC） |
+| `scheduler_time_zone` | | `Etc/UTC` | Scheduler 显示时区和测评报告文件名时间戳的时区（与 `Tab2` 无关：`Tab2` 触发时间始终按新加坡时间 SGT, UTC+8） |
+| `scheduled_max_concurrent_stores_total` | | `20` | 定时巡检全局并发上限：所有 `Tab2` 规则加起来同时运行的门店作业数，`1`–`100`。每条规则自己的上限在 `Tab2` J 列 `Max_Concurrent_Stores` |
 | `enable_standalone_cloud_run` | | `true` | 部署 worker / 作业 / Scheduler；保持 `true` |
 | `workspace_bucket_name` | | `""` | 空 = `<PROJECT_ID>-<p>-workspace` |
 | `staging_bucket_name` | | `""` | 空 = `<PROJECT_ID>-<p>-staging`；上线后不能改 |
@@ -1086,7 +1112,7 @@ gcloud storage rm -r gs://<PROJECT_ID>-tfstate/<p>/
 | `trigger_repository` | | `""` | 推送即部署用的 Cloud Build 二代仓库；空 = 只手动部署 |
 | `trigger_branch` | | `^main$` | 推送哪个分支触发部署 |
 | `trigger_require_approval` | | `false` | 每次触发是否要人工批准 |
-| `iac_dir` | | `03_implementation/03_iac_and_code` | 触发器用：`main.tf` 在仓库里的相对路径。**交付仓库 `main.tf` 在根目录，开推送即部署时必须设 `iac_dir = "."`** |
+| `iac_dir` | | `.` | 触发器用：`main.tf` 在仓库里的相对路径。本交付仓库 `main.tf` 就在根目录，保持默认 `.` 即可；只有把代码放进别的仓库的子目录时才需要改 |
 | `display_label` | | `""` | 资源显示名里的标签 |
 | `state_bucket` | | `""`（= `<PROJECT_ID>-tfstate`） | 状态桶 |
 | `image_name` | | `cctv-audit-worker` | 镜像名（= `_IMAGE`） |

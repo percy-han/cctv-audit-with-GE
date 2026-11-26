@@ -15,15 +15,18 @@ import asyncio
 import math
 import logging
 import os
+import random
+import re
 import threading
 import time
-from typing import Any, NoReturn, Optional, List, Sequence
+from typing import Any, Dict, NoReturn, Optional, List, Sequence, Tuple
 
 from pathlib import Path
 
 
 import google.auth
 import google.auth.exceptions
+import httpx
 import tenacity
 from google import genai
 from google.genai import types
@@ -40,6 +43,80 @@ _SCOPES = (
 
 _client_lock = asyncio.Lock()
 _client: Optional[genai.Client] = None
+
+
+def normalise_sheet_audit_id(raw_value: Any, expected_audit_id: str = "") -> str:
+    """Normalises a report-Sheet `Audit ID` cell (Col A) back to the canonical hex `job_id` string.
+
+    Google Sheets may hand back an all-digit hex id (`"581475"`) as int `581475`, float `581475.0`,
+    or (with the default FORMATTED_VALUE render) scientific text; legacy `USER_ENTERED` writes also
+    dropped leading zeros (`"005814"` -> `5814`). When `expected_audit_id` is given, any value that is
+    the same id (case-insensitively, or numerically equal for all-digit ids) returns `expected_audit_id`.
+    """
+    if isinstance(raw_value, bool):
+        s = str(raw_value)
+    elif isinstance(raw_value, int):
+        s = str(raw_value)
+    elif (
+        isinstance(raw_value, float)
+        and math.isfinite(raw_value)
+        and raw_value.is_integer()
+        and abs(raw_value) < 1e18
+    ):
+        s = str(int(raw_value))
+    else:
+        s = str(raw_value if raw_value is not None else "").strip()
+        if s.startswith("'"):
+            s = s[1:].strip()
+    exp = str(expected_audit_id or "").strip()
+    if exp:
+        if s.lower() == exp.lower():
+            return exp
+        if exp.isascii() and exp.isdigit() and s.isascii() and s.isdigit() and int(s) == int(exp):
+            return exp
+    return s
+
+
+def _sheet_cell_to_str(value: Any) -> str:
+    """Stringifies an UNFORMATTED_VALUE Sheet cell (`581475.0` -> `"581475"`, `0.95` -> `"0.95"`)."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer() and abs(value) < 1e18:
+        return str(int(value))
+    return str(value)
+
+
+# `UNFORMATTED_VALUE` alone would render date/time/duration cells (legacy USER_ENTERED `02:57`, a
+# supervisor-typed date) as serial numbers; `FORMATTED_STRING` keeps those as their displayed text while
+# plain numbers (e.g. a `0.00E+00`-masked `581475`) still come back unformatted.
+_UNFORMATTED_READ_OPTION_SETS: Tuple[Dict[str, str], ...] = (
+    {"valueRenderOption": "UNFORMATTED_VALUE", "dateTimeRenderOption": "FORMATTED_STRING"},
+    {"valueRenderOption": "UNFORMATTED_VALUE"},
+    {},
+)
+
+
+def _call_with_unformatted_options(method: Any, **kwargs: Any) -> Any:
+    """Calls a Sheets `values()` read with the richest render options a (possibly minimal fake) accepts."""
+    for idx, opts in enumerate(_UNFORMATTED_READ_OPTION_SETS):
+        try:
+            return method(**opts, **kwargs)
+        except TypeError:
+            if idx == len(_UNFORMATTED_READ_OPTION_SETS) - 1:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _values_get_unformatted(values_api: Any, **kwargs: Any) -> Any:
+    """`values().get(...)` with UNFORMATTED_VALUE + FORMATTED_STRING date/times, tolerating minimal fakes."""
+    return _call_with_unformatted_options(values_api.get, **kwargs)
+
+
+def _values_batch_get_unformatted(values_api: Any, **kwargs: Any) -> Any:
+    """`values().batchGet(...)` with UNFORMATTED_VALUE + FORMATTED_STRING date/times, tolerating minimal fakes."""
+    return _call_with_unformatted_options(values_api.batchGet, **kwargs)
 
 
 def credentials_without_quota_project():
@@ -87,17 +164,73 @@ async def get_genai_client() -> genai.Client:
 AGENTIC_NOT_ENABLED_MARKER = "Agentic video processing is not enabled"
 
 
+def _structured_status(exc: BaseException) -> tuple[Optional[int], str]:
+    """(HTTP code, upper-cased status) from a structured API error, else (None, "").
+
+    `google.genai.errors.APIError` (and `google.api_core` errors) carry `code: int` / `status`;
+    those are authoritative. `str(exc)` also embeds the free-form `details` (request ids, quota
+    values, `.504Z` timestamps, gs:// URIs with a hex job id), so substring matching on it can
+    misclassify a 400/429/503 as a 504 -- text is only consulted for unstructured exceptions.
+    """
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code, str(getattr(exc, "status", "") or "").upper()
+    return None, ""
+
+
+def _exc_texts(exc: BaseException) -> tuple[str, str]:
+    return str(exc), str(getattr(exc, "message", "") or "")
+
+
+_TRANSIENT_CODES = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_STATUSES = frozenset({"RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL"})
+_TRANSIENT_CODE_RE = re.compile(r"\b(?:429|500|502|503|504)\b")
+_TRANSIENT_TEXT_MARKERS = ("RESOURCE_EXHAUSTED", "UNAVAILABLE", "DeadlineExceeded")
+
+
 def _is_transient_error(exc: BaseException) -> bool:
-    msg = str(exc)
-    if AGENTIC_NOT_ENABLED_MARKER in msg:
+    if any(AGENTIC_NOT_ENABLED_MARKER in text for text in _exc_texts(exc)):
         # Deterministic per model: every attempt gets the same 400, so backoff only delays the
         # auditor's static-sampling fallback (and a stray "500"/"503" inside the error body or a
         # request id must not turn it into 4 attempts).
         return False
+    code, status = _structured_status(exc)
+    if code is not None:
+        return code in _TRANSIENT_CODES or status in _TRANSIENT_STATUSES
+    msg = str(exc)
+    return bool(_TRANSIENT_CODE_RE.search(msg)) or any(marker in msg for marker in _TRANSIENT_TEXT_MARKERS)
+
+
+# Deadline/timeout classification shared with `agentic_auditor.is_deadline_exceeded_error`: Vertex's
+# 600s GFE wall surfaces as `504 DEADLINE_EXCEEDED` / `Gateway Timeout`; client-side it is
+# `httpx.TimeoutException` (google-genai's httpx transport, fires 15s before our wait_for guard)
+# or `asyncio.TimeoutError` / `TimeoutError` (the wait_for guard itself).
+DEADLINE_ERROR_MARKERS: tuple[str, ...] = ("DEADLINE_EXCEEDED", "DeadlineExceeded", "Gateway Timeout")
+_DEADLINE_CODE_RE = re.compile(r"\b504\b")
+_CLIENT_TIMEOUT_TYPES: tuple[type[BaseException], ...] = (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)
+
+
+def is_deadline_error(exc: BaseException) -> bool:
+    """True for a 504 DEADLINE_EXCEEDED / Gateway Timeout or a client-side timeout.
+
+    Structured API errors are judged by `code == 504` / `status == DEADLINE_EXCEEDED` only;
+    unstructured ones by text markers and a word-bounded `504` (never a bare substring).
+    """
+    if isinstance(exc, _CLIENT_TIMEOUT_TYPES):
+        return True
+    code, status = _structured_status(exc)
+    if code is not None:
+        return code == 504 or status == "DEADLINE_EXCEEDED"
     return any(
-        code in msg
-        for code in ("429", "500", "502", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DeadlineExceeded")
+        _DEADLINE_CODE_RE.search(text) or any(marker in text for marker in DEADLINE_ERROR_MARKERS)
+        for text in _exc_texts(exc)
     )
+
+
+def _is_transient_non_deadline_error(exc: BaseException) -> bool:
+    """`_is_transient_error` minus deadline/timeout errors: a fast 429/500/502/503 still retries, a
+    600s 504 does not (repeating a deterministic temperature=0.0 call just burns another 600s)."""
+    return not is_deadline_error(exc) and _is_transient_error(exc)
 
 
 # Per-call Gemini timeout scales with the slice length: 2.5 s per second of video (the user's rule:
@@ -122,8 +255,13 @@ async def generate_content_with_retry(
     max_delay_sec: float = 30.0,
     client: Optional[genai.Client] = None,
     timeout_ms: Optional[int] = None,
+    retry_on_deadline: bool = True,
 ) -> Any:
     """Calls `client.aio.models.generate_content` with tenacity exponential backoff.
+
+    `retry_on_deadline=False` keeps retrying fast transient errors (429/500/502/503,
+    RESOURCE_EXHAUSTED, UNAVAILABLE) but raises deadline/timeout errors (`is_deadline_error`) after
+    the attempt that hit them, so the caller can degrade instead of repeating a 600s call.
 
     `timeout_ms` (default `config.gemini_timeout_ms`, the client-level timeout) bounds each attempt:
     a different value is sent as a per-request `http_options.timeout`, which the SDK patches over the
@@ -142,7 +280,9 @@ async def generate_content_with_retry(
     @tenacity.retry(
         stop=tenacity.stop_after_attempt(max_attempts),
         wait=tenacity.wait_random_exponential(multiplier=base_delay_sec, max=max_delay_sec),
-        retry=tenacity.retry_if_exception(_is_transient_error),
+        retry=tenacity.retry_if_exception(
+            _is_transient_error if retry_on_deadline else _is_transient_non_deadline_error
+        ),
         reraise=True,
         before_sleep=tenacity.before_sleep_log(logger, logging.WARNING),
     )
@@ -486,6 +626,40 @@ def _reraise_as_config_error(exc: BaseException, folder_id: str) -> NoReturn:
     raise mapped from exc
 
 
+# Evidence clip upload budget (design §2.3, F-18 / R13-M-01): <= 3 attempts inside a 165s monotonic
+# deadline, each attempt's socket timeout = min(65, remaining - 3, max(35, 20 + 2 s/MB)); no new attempt
+# with < 15s left. 165s < the callers' 180s `asyncio.wait_for`, so no worker thread outlives its caller.
+EVIDENCE_UPLOAD_DEADLINE_SEC = 165.0
+EVIDENCE_UPLOAD_MAX_ATTEMPTS = 3
+EVIDENCE_UPLOAD_BACKOFF_SEC: tuple[float, ...] = (1.0, 2.0)
+EVIDENCE_UPLOAD_MIN_REMAINING_SEC = 15.0
+EVIDENCE_UPLOAD_OUTER_TIMEOUT_SEC = 180.0
+# Clock behind the upload deadline (a module attribute so tests can drive it without touching the
+# event loop's own `time.monotonic`).
+_upload_clock = time.monotonic
+
+
+def evidence_upload_monotonic() -> float:
+    return _upload_clock()
+
+
+def evidence_upload_attempt_timeout(remaining_sec: float, size_bytes: int) -> float:
+    """Socket timeout for one evidence upload attempt with `remaining_sec` of the 165s budget left."""
+    size_mb = max(0.0, float(size_bytes)) / (1024.0 * 1024.0)
+    return max(2.0, min(65.0, remaining_sec - 3.0, max(35.0, 20.0 + size_mb * 2.0)))
+
+
+def _is_permanent_upload_error(exc: BaseException) -> bool:
+    """4xx that no retry can fix (bad request / auth / non-rate-limit 403 / 404); 408 and 429 stay transient."""
+    status = _http_status(exc)
+    if status is None or status >= 500 or status in (408, 429):
+        return False
+    if status == 403:
+        text = _http_error_text(exc).lower()
+        return not ("ratelimitexceeded" in text or "userratelimitexceeded" in text)
+    return 400 <= status < 500
+
+
 _FOLDER_MIME = "application/vnd.google-apps.folder"
 _SPREADSHEET_MIME = "application/vnd.google-apps.spreadsheet"
 _WRITE_PROBE_NAME = ".cctv_audit_write_probe"
@@ -535,13 +709,47 @@ REVIEW_STATUS_OPTIONS = ["PENDING", "✅ CONFIRMED", "❌ FALSE_POSITIVE", "⚠�
 from .video_ingestor import VideoMetadataItem
 
 
+# M4 (design §4.2): Drive folder metadata for country-profile ancestry walks, shared by every store of a
+# batch / GE session (600s TTL). Key: (impersonated identity, folder_id). Value: (monotonic_ts,
+# {"name", "parents"} or None for a deterministic 404 / non-rate-limit 403 boundary).
+_FOLDER_ANCESTRY_CACHE: Dict[Tuple[str, str], Tuple[float, Optional[Dict[str, Any]]]] = {}
+_FOLDER_ANCESTRY_CACHE_TTL_SEC = 600.0
+_ANCESTRY_RATE_LIMIT_MARKERS = (
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "rate_limit_exceeded",
+    "quota exceeded",
+    "quotaexceeded",
+)
+
+
+def _is_deterministic_folder_boundary(exc: BaseException) -> bool:
+    """True for HTTP 404 or a non-rate-limit 403 (unshared parent); transient faults return False."""
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    if status == 404:
+        return True
+    if status == 403:
+        blob = str(exc)
+        content = getattr(exc, "content", b"")
+        if isinstance(content, (bytes, bytearray)):
+            blob += content.decode("utf-8", "replace")
+        elif content:
+            blob += str(content)
+        return not any(m in blob.lower() for m in _ANCESTRY_RATE_LIMIT_MARKERS)
+    return False
+
+
 class GoogleWorkspaceGateway:
     """All Drive / Sheets I/O. Credentials resolve lazily per call, never at import time."""
 
     def __init__(self, impersonate_user: Optional[str] = None) -> None:
         self._impersonate_user = (impersonate_user or "").strip() or None
 
-    def _drive_service(self):
+    def _drive_service(self, timeout_sec: Optional[float] = None):
         from googleapiclient.discovery import build
 
         creds = (
@@ -549,7 +757,24 @@ class GoogleWorkspaceGateway:
             if self._impersonate_user
             else workspace_credentials()
         )
-        return build("drive", "v3", credentials=creds, cache_discovery=False)
+        if timeout_sec is None:
+            return build("drive", "v3", credentials=creds, cache_discovery=False)
+        import google_auth_httplib2
+        import httplib2
+
+        authed_http = google_auth_httplib2.AuthorizedHttp(
+            creds, http=httplib2.Http(timeout=max(2.0, float(timeout_sec)))
+        )
+        # `build(..., http=...)` must not also receive `credentials=`.
+        return build("drive", "v3", http=authed_http, cache_discovery=False)
+
+    def _open_drive_service(self, timeout_sec: Optional[float] = None):
+        """`_drive_service(timeout_sec=...)`, tolerating zero-argument replacements (test doubles)."""
+        fn = self._drive_service
+        try:
+            return fn(timeout_sec=timeout_sec)
+        except TypeError:
+            return fn()
 
     def _sheets_service(self):
         from googleapiclient.discovery import build
@@ -632,6 +857,68 @@ class GoogleWorkspaceGateway:
             return name
 
         return await asyncio.to_thread(_probe)
+
+    async def resolve_folder_ancestry(
+        self, folder_id: str, max_depth: int = 8
+    ) -> Tuple[List[str], bool]:
+        """`(names, boundary_reached)`: folder names from `folder_id` (leaf first) up to the root.
+
+        Walks `parents[0]` at most `max_depth` levels through the shared 600s `_FOLDER_ANCESTRY_CACHE`
+        (sibling stores fetch a common ancestor once). An unshared / 403 / 404 parent stops the walk
+        cleanly with `boundary_reached=True`; it never raises.
+        """
+
+        def _walk() -> Tuple[List[str], bool]:
+            names: List[str] = []
+            drive: Any = None
+            curr: Optional[str] = (folder_id or "").strip() or None
+            visited: set[str] = set()
+            identity = self._impersonate_user or ""
+            for _ in range(max(1, int(max_depth))):
+                if not curr or curr in visited:
+                    return names, False
+                visited.add(curr)
+                now = time.monotonic()
+                cache_key = (identity, curr)
+                hit = _FOLDER_ANCESTRY_CACHE.get(cache_key)
+                if hit is not None and now - hit[0] < _FOLDER_ANCESTRY_CACHE_TTL_SEC:
+                    meta = hit[1]
+                else:
+                    try:
+                        if drive is None:
+                            drive = self._open_drive_service(10.0)
+                        raw = (
+                            drive.files()
+                            .get(fileId=curr, fields="id, name, parents", supportsAllDrives=True)
+                            .execute(num_retries=2)
+                        )
+                        meta = {
+                            "name": str(raw.get("name") or "").strip(),
+                            "parents": list(raw.get("parents") or []),
+                        }
+                    except Exception as exc:
+                        if _is_deterministic_folder_boundary(exc):
+                            # Unshared (non-rate-limit 403) / deleted (404) parent: a stable boundary.
+                            logger.info("Folder ancestry walk stopped at %s (boundary): %s", curr, exc)
+                            _FOLDER_ANCESTRY_CACHE[cache_key] = (now, None)
+                        else:
+                            # Transient (429 / 5xx / rate-limit 403 / timeout): never poison sibling stores.
+                            logger.warning("Folder ancestry walk interrupted at %s (transient, not cached): %s", curr, exc)
+                        return names, True
+                    _FOLDER_ANCESTRY_CACHE[cache_key] = (now, meta)
+                if meta is None:
+                    return names, True
+                if meta.get("name"):
+                    names.append(str(meta["name"]))
+                parents = meta.get("parents") or []
+                curr = str(parents[0]).strip() if parents else None
+            return names, False
+
+        try:
+            return await asyncio.to_thread(_walk)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Folder ancestry resolution failed for %s: %s", folder_id, exc)
+            return [], True
 
     async def check_sheet_readable(self, sheet_id: str) -> str:
         """The SOP master Sheet is visible to the Workspace identity and is a native Google Sheet.
@@ -863,66 +1150,108 @@ class GoogleWorkspaceGateway:
         return await loop.run_in_executor(None, _ensure)
 
     async def upload_evidence_mp4(self, subfolder_id: str, local_path: Path) -> str:
-        loop = asyncio.get_running_loop()
+        """Uploads one evidence clip with up to 3 attempts inside a 165s monotonic budget (design §2.3).
 
-        def _up() -> str:
+        Each attempt is one `files().list` duplicate check + one `files().create`, both with
+        `num_retries=0` on an HTTP client whose socket timeout is the attempt's share of the budget.
+        Workspace configuration errors (storage quota, access) raise immediately; permanent 4xx stop the
+        retries; an empty result or transient error is retried after `1s / 2s × U(0.8, 1.2)`. Returns ""
+        when the budget is spent, so callers' 180s `asyncio.wait_for` never orphans a running upload.
+        """
+        loop = asyncio.get_running_loop()
+        try:
+            size_bytes = local_path.stat().st_size
+        except OSError:
+            size_bytes = 0
+
+        def _attempt(attempt_timeout: float) -> str:
             from googleapiclient.http import MediaFileUpload
 
-            drive = self._drive_service()
-            try:
-                # Avoid duplicate uploads if a retry already created the same clip file in subfolder_id
-                q = (
-                    f"'{subfolder_id}' in parents and name='{local_path.name}' "
-                    f"and trashed=false"
+            # M2-M-03: the dedup `files().list` gets a short bounded socket timeout, and `files().create`
+            # only gets what is left of the shared deadline afterwards, so one attempt never overruns 165s.
+            list_drive = self._open_drive_service(min(10.0, attempt_timeout))
+            # Avoid duplicate uploads if an earlier attempt already created the same clip file.
+            q = (
+                f"'{subfolder_id}' in parents and name='{local_path.name}' "
+                f"and trashed=false"
+            )
+            existing = (
+                list_drive.files()
+                .list(
+                    q=q,
+                    fields="files(id)",
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
                 )
-                existing = (
-                    drive.files()
-                    .list(
-                        q=q,
-                        fields="files(id)",
-                        supportsAllDrives=True,
-                        includeItemsFromAllDrives=True,
-                    )
-                    .execute(num_retries=3)
-                    .get("files", [])
-                )
-                if existing:
-                    return f"https://drive.google.com/file/d/{existing[0]['id']}/view"
+                .execute(num_retries=0)
+                .get("files", [])
+            )
+            if existing:
+                return f"https://drive.google.com/file/d/{existing[0]['id']}/view"
 
-                metadata = {"name": local_path.name, "parents": [subfolder_id]}
-                media = MediaFileUpload(
-                    str(local_path), mimetype="video/mp4", resumable=True
+            rem_for_create = deadline - evidence_upload_monotonic()
+            if rem_for_create < 5.0:
+                logger.warning(
+                    "Skipping Drive create for evidence clip %s: only %.1fs of the upload budget left",
+                    local_path.name, rem_for_create,
                 )
-                f = (
-                    drive.files()
-                    .create(
-                        body=metadata,
-                        media_body=media,
-                        fields="id, webViewLink",
-                        supportsAllDrives=True,
-                    )
-                    .execute(num_retries=3)
+                return ""
+            create_timeout = max(2.0, min(attempt_timeout, rem_for_create - 2.0))
+            drive = self._open_drive_service(create_timeout)
+            metadata = {"name": local_path.name, "parents": [subfolder_id]}
+            media = MediaFileUpload(str(local_path), mimetype="video/mp4", resumable=True)
+            f = (
+                drive.files()
+                .create(
+                    body=metadata,
+                    media_body=media,
+                    fields="id, webViewLink",
+                    supportsAllDrives=True,
                 )
-                fid = f.get("id")
-                if fid:
-                    return f"https://drive.google.com/file/d/{fid}/view"
-                link = f.get("webViewLink", "")
-                if link:
-                    return link
+                .execute(num_retries=0)
+            )
+            fid = (f or {}).get("id")
+            if fid:
+                return f"https://drive.google.com/file/d/{fid}/view"
+            return (f or {}).get("webViewLink", "") or ""
+
+        deadline = evidence_upload_monotonic() + EVIDENCE_UPLOAD_DEADLINE_SEC
+        for attempt in range(EVIDENCE_UPLOAD_MAX_ATTEMPTS):
+            remaining = deadline - evidence_upload_monotonic()
+            if remaining < EVIDENCE_UPLOAD_MIN_REMAINING_SEC:
+                break
+            attempt_timeout = evidence_upload_attempt_timeout(remaining, size_bytes)
+            try:
+                url = await loop.run_in_executor(None, _attempt, attempt_timeout)
+                if url:
+                    return url
+                logger.warning(
+                    "Drive returned no file id for evidence clip %s (attempt %d/%d)",
+                    local_path.name, attempt + 1, EVIDENCE_UPLOAD_MAX_ATTEMPTS,
+                )
             except Exception as e:
                 mapped = _classify_write_error(e, subfolder_id)
                 if isinstance(mapped, WorkspaceConfigError):
                     if mapped is e:
                         raise
                     raise mapped from e
+                if _is_permanent_upload_error(e):
+                    logger.warning(
+                        "Permanent error uploading evidence clip %s to Drive (no retry): %s", local_path.name, e
+                    )
+                    return ""
                 logger.warning(
-                    "Failed to upload evidence clip %s to Drive: %s",
-                    local_path.name,
-                    e,
+                    "Failed to upload evidence clip %s to Drive (attempt %d/%d): %s",
+                    local_path.name, attempt + 1, EVIDENCE_UPLOAD_MAX_ATTEMPTS, e,
                 )
-            return ""
-
-        return await loop.run_in_executor(None, _up)
+            if attempt + 1 >= EVIDENCE_UPLOAD_MAX_ATTEMPTS:
+                break
+            backoff = EVIDENCE_UPLOAD_BACKOFF_SEC[min(attempt, len(EVIDENCE_UPLOAD_BACKOFF_SEC) - 1)]
+            sleep_s = backoff * random.uniform(0.8, 1.2)
+            if deadline - evidence_upload_monotonic() - sleep_s < EVIDENCE_UPLOAD_MIN_REMAINING_SEC:
+                break
+            await asyncio.sleep(sleep_s)
+        return ""
 
     async def create_dual_tab_report_sheet(
         self,
@@ -1072,10 +1401,54 @@ class GoogleWorkspaceGateway:
                             {"addSheet": {"properties": {"title": target_tab}}}
                         )
 
+            # Column A (`Audit ID`) must stay plain text on both tabs: a reused Sheet may still carry a
+            # `0.00E+00` scientific mask from an earlier USER_ENTERED write of a hex id like `31e231`.
+            title_to_sheet_id: Dict[str, Any] = {}
+            for s_meta in existing_sheets:
+                props = s_meta.get("properties", {}) or {}
+                if props.get("title") and props.get("sheetId") is not None:
+                    title_to_sheet_id[str(props["title"])] = props["sheetId"]
+            if created_new_sheet and existing_sheets:
+                title_to_sheet_id[tab1_title] = (
+                    existing_sheets[0].get("properties", {}).get("sheetId", 0)
+                )
+
+            def _text_col_a_request(sheet_id: Any) -> Dict[str, Any]:
+                return {
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "startColumnIndex": 0,
+                            "endColumnIndex": 1,
+                        },
+                        "cell": {"userEnteredFormat": {"numberFormat": {"type": "TEXT"}}},
+                        "fields": "userEnteredFormat.numberFormat",
+                    }
+                }
+
+            add_reply = None
             if requests_body:
-                sheets.spreadsheets().batchUpdate(
+                add_reply = sheets.spreadsheets().batchUpdate(
                     spreadsheetId=sid, body={"requests": requests_body}
                 ).execute(num_retries=3)
+            for reply in ((add_reply or {}).get("replies") or []) if isinstance(add_reply, dict) else []:
+                props = ((reply or {}).get("addSheet") or {}).get("properties") or {}
+                if props.get("title") and props.get("sheetId") is not None:
+                    title_to_sheet_id[str(props["title"])] = props["sheetId"]
+            format_requests = [
+                _text_col_a_request(title_to_sheet_id[t])
+                for t in dict.fromkeys((tab1_title, tab2_title))
+                if t in title_to_sheet_id
+            ]
+            if format_requests:
+                try:
+                    sheets.spreadsheets().batchUpdate(
+                        spreadsheetId=sid, body={"requests": format_requests}
+                    ).execute(num_retries=3)
+                except Exception as exc:  # noqa: BLE001 - RAW writes still keep ids as text
+                    logger.warning(
+                        "Non-fatal warning resetting Audit ID column format on %s: %s", sid, exc
+                    )
 
             audited_video_filenames = {
                 str(getattr(r, "video_filename", "")).strip()
@@ -1088,20 +1461,20 @@ class GoogleWorkspaceGateway:
                 try:
                     read_t1 = next((t for t in LEGACY_TAB1_TITLES if t in existing_titles), tab1_title)
                     if read_t1 in existing_titles:
-                        res1 = (
-                            sheets.spreadsheets()
-                            .values()
-                            .get(spreadsheetId=sid, range=f"'{read_t1}'!A2:K")
-                            .execute(num_retries=3)
-                        )
+                        res1 = _values_get_unformatted(
+                            sheets.spreadsheets().values(),
+                            spreadsheetId=sid,
+                            range=f"'{read_t1}'!A2:K",
+                        ).execute(num_retries=3)
                         for raw_row in res1.get("values", []) or []:
-                            row_video = str(raw_row[1]).strip() if len(raw_row) > 1 else ""
-                            row_rule = str(raw_row[3]).strip().upper() if len(raw_row) > 3 else ""
+                            row_video = _sheet_cell_to_str(raw_row[1]).strip() if len(raw_row) > 1 else ""
+                            row_rule = _sheet_cell_to_str(raw_row[3]).strip().upper() if len(raw_row) > 3 else ""
                             if row_video and (
                                 row_video not in audited_video_filenames
                                 or (bool(scoped_rules) and row_rule not in scoped_rules)
                             ):
-                                padded = [str(c) for c in raw_row[:11]] + [""] * max(0, 11 - len(raw_row))
+                                padded = [_sheet_cell_to_str(c) for c in raw_row[:11]] + [""] * max(0, 11 - len(raw_row))
+                                padded[0] = normalise_sheet_audit_id(raw_row[0]) if raw_row else ""
                                 try:
                                     padded[6] = float(padded[6] or 0.0)
                                 except (TypeError, ValueError):
@@ -1111,15 +1484,14 @@ class GoogleWorkspaceGateway:
                                 kept_tab1_rows.append(padded)
                     read_t2 = next((t for t in LEGACY_TAB2_TITLES if t in existing_titles), tab2_title)
                     if read_t2 in existing_titles:
-                        res2 = (
-                            sheets.spreadsheets()
-                            .values()
-                            .get(spreadsheetId=sid, range=f"'{read_t2}'!A2:O")
-                            .execute(num_retries=3)
-                        )
+                        res2 = _values_get_unformatted(
+                            sheets.spreadsheets().values(),
+                            spreadsheetId=sid,
+                            range=f"'{read_t2}'!A2:O",
+                        ).execute(num_retries=3)
                         for raw_row in res2.get("values", []) or []:
-                            row_video2 = str(raw_row[2]).strip() if len(raw_row) > 2 else ""
-                            row_prompt2 = str(raw_row[6]).strip() if len(raw_row) > 6 else ""
+                            row_video2 = _sheet_cell_to_str(raw_row[2]).strip() if len(raw_row) > 2 else ""
+                            row_prompt2 = _sheet_cell_to_str(raw_row[6]).strip() if len(raw_row) > 6 else ""
                             if row_video2 and (
                                 row_video2 not in audited_video_filenames
                                 or (
@@ -1128,9 +1500,10 @@ class GoogleWorkspaceGateway:
                                     and row_prompt2 not in current_prompt_versions
                                 )
                             ):
-                                padded2: List[Any] = [str(c) for c in raw_row[:15]] + [""] * max(
+                                padded2: List[Any] = [_sheet_cell_to_str(c) for c in raw_row[:15]] + [""] * max(
                                     0, 15 - len(raw_row)
                                 )
+                                padded2[0] = normalise_sheet_audit_id(raw_row[0]) if raw_row else ""
                                 for f_idx in (3, 11):
                                     try:
                                         padded2[f_idx] = float(padded2[f_idx] or 0.0)
@@ -1207,7 +1580,7 @@ class GoogleWorkspaceGateway:
             sheets.spreadsheets().values().batchUpdate(
                 spreadsheetId=sid,
                 body={
-                    "valueInputOption": "USER_ENTERED",
+                    "valueInputOption": "RAW",
                     "data": [
                         {"range": f"'{tab1_title}'!A1", "values": tab1_values},
                         {"range": f"'{tab2_title}'!A1", "values": tab2_values},
@@ -1268,40 +1641,29 @@ class GoogleWorkspaceGateway:
             tab1_title = TAB1_TITLE
             tab2_title = TAB2_TITLE
             try:
-                res = (
-                    sheets.spreadsheets()
-                    .values()
-                    .batchGet(
-                        spreadsheetId=sid,
-                        ranges=[f"'{tab1_title}'!A2:K", f"'{tab2_title}'!A2:O"],
-                    )
-                    .execute(num_retries=3)
-                )
+                res = _values_batch_get_unformatted(
+                    sheets.spreadsheets().values(),
+                    spreadsheetId=sid,
+                    ranges=[f"'{tab1_title}'!A2:K", f"'{tab2_title}'!A2:O"],
+                ).execute(num_retries=3)
             except Exception:
                 tab1_title = "违规事件 3 秒复核台"
                 tab2_title = "本次视频 Token 消耗与耗时账单"
-                res = (
-                    sheets.spreadsheets()
-                    .values()
-                    .batchGet(
-                        spreadsheetId=sid,
-                        ranges=[f"'{tab1_title}'!A2:K", f"'{tab2_title}'!A2:O"],
-                    )
-                    .execute(num_retries=3)
-                )
+                res = _values_batch_get_unformatted(
+                    sheets.spreadsheets().values(),
+                    spreadsheetId=sid,
+                    ranges=[f"'{tab1_title}'!A2:K", f"'{tab2_title}'!A2:O"],
+                ).execute(num_retries=3)
             val_ranges = res.get("valueRanges", []) or []
             raw_t1 = (val_ranges[0].get("values", []) if len(val_ranges) > 0 else []) or []
             raw_t2 = (val_ranges[1].get("values", []) if len(val_ranges) > 1 else []) or []
-            t1 = [
-                [str(c) for c in r[:11]] + [""] * max(0, 11 - len(r))
-                for r in raw_t1
-                if any(str(c).strip() for c in r)
-            ]
-            t2 = [
-                [str(c) for c in r[:15]] + [""] * max(0, 15 - len(r))
-                for r in raw_t2
-                if any(str(c).strip() for c in r)
-            ]
+            def _clean(r: Sequence[Any], width: int) -> List[str]:
+                row = [_sheet_cell_to_str(c) for c in list(r)[:width]] + [""] * max(0, width - len(r))
+                row[0] = normalise_sheet_audit_id(r[0]) if len(r) > 0 else ""
+                return row
+
+            t1 = [_clean(r, 11) for r in raw_t1 if any(_sheet_cell_to_str(c).strip() for c in r)]
+            t2 = [_clean(r, 15) for r in raw_t2 if any(_sheet_cell_to_str(c).strip() for c in r)]
             return t1, t2
 
         return await loop.run_in_executor(None, _read)
@@ -1328,20 +1690,18 @@ class GoogleWorkspaceGateway:
             tab1_title = TAB1_TITLE
             sheets = self._sheets_service()
             try:
-                res1 = (
-                    sheets.spreadsheets()
-                    .values()
-                    .get(spreadsheetId=sid, range=f"'{tab1_title}'!A2:K")
-                    .execute(num_retries=3)
-                )
+                res1 = _values_get_unformatted(
+                    sheets.spreadsheets().values(),
+                    spreadsheetId=sid,
+                    range=f"'{tab1_title}'!A2:K",
+                ).execute(num_retries=3)
             except Exception:
                 tab1_title = "违规事件 3 秒复核台"
-                res1 = (
-                    sheets.spreadsheets()
-                    .values()
-                    .get(spreadsheetId=sid, range=f"'{tab1_title}'!A2:K")
-                    .execute(num_retries=3)
-                )
+                res1 = _values_get_unformatted(
+                    sheets.spreadsheets().values(),
+                    spreadsheetId=sid,
+                    range=f"'{tab1_title}'!A2:K",
+                ).execute(num_retries=3)
             raw_rows = res1.get("values", []) or []
             _, patches = match_and_apply_tab1_reviews(raw_rows, updates)
             if not patches:
@@ -1356,7 +1716,7 @@ class GoogleWorkspaceGateway:
             sheets.spreadsheets().values().batchUpdate(
                 spreadsheetId=sid,
                 body={
-                    "valueInputOption": "USER_ENTERED",
+                    "valueInputOption": "RAW",
                     "data": data_ranges,
                 },
             ).execute(num_retries=3)

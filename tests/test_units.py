@@ -783,15 +783,18 @@ def test_agentic_media_processing_is_set_on_the_video_part() -> None:
     assert inline_3x_static.inline_data.data == inline_bytes
     assert inline_3x_static.media_processing is None
 
-    # The config never carries the switch (it has no such field) and is identical for every call.
+    # The config never carries the switch (it has no such field) and is identical for every call,
+    # and no primary request sets thinking_config (Round 92: native dynamic thinking on Step 1).
     assert "media_processing" not in types.GenerateContentConfig.model_fields
     for call in calls:
         assert "media_processing" not in call.gen_config.model_dump(exclude_none=True)
         assert call.gen_config.system_instruction == "SYS"
         assert call.gen_config.response_schema is WindowResult
+    for call in calls:
+        assert call.gen_config.thinking_config is None
     for other in (calls[2], calls[4]):
-        assert calls[0].gen_config.model_dump(exclude={"response_schema"}) == other.gen_config.model_dump(
-            exclude={"response_schema"}
+        assert calls[0].gen_config.model_dump(exclude={"response_schema", "thinking_config"}) == other.gen_config.model_dump(
+            exclude={"response_schema", "thinking_config"}
         )
 
     # The switch defaults to "agentic", is read from VIDEO_MEDIA_PROCESSING (trimmed, any case), and a
@@ -983,7 +986,12 @@ def test_full_v10_and_chagee_v2_yaml_prompt_loading() -> None:
     cfg = asyncio.run(pm.load_active_config(sheet_id=""))
     assert len(cfg.rules) == 24
     assert "suspected contact is never exempted" in cfg.system_instruction
-    assert "Partner enter work, on the switch" in cfg.system_instruction
+    # REQ-016 / REQ-021 (2026-11-23): shift start / switches is no longer a handwash trigger; A1 is the
+    # 9-item high-risk list with the exterior trash-drawer handle exemption; phone RED_LINE is front-bar only.
+    assert "Partner enter work, on the switch" not in cfg.system_instruction
+    assert "ONLY 9 high-risk cross-contamination triggers" in cfg.system_instruction
+    assert "EXPLICIT EXTERIOR HANDLE EXEMPTION" in cfg.system_instruction
+    assert "Front-Bar Customer-Attending Mobile Phone Rule" in cfg.system_instruction
     assert "B1-1 · Langtuo Complete 15-Step Weekly Clean Verification (SOP 21)" in cfg.system_instruction
     assert "evaporator cube grid" in cfg.system_instruction
     assert "side grid" in cfg.system_instruction

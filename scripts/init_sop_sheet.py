@@ -5,7 +5,8 @@ The audit service reads its Layer 2 SOP rules at run time from the Google Sheet 
 Terraform variable `master_prompt_sheet_id`:
   * tab `Tab0_版本总控与回滚开关` holds the pointers (row `Active_Prompt_Version` = name of the
     rules tab to use, `Active_Model_Version`, `Fallback_Model_Version`);
-  * the rules tab holds one SOP rule per row (9 columns, header in row 1).
+  * the rules tab holds one SOP rule per row (10 columns incl. optional Col J `merge_window_sec`;
+    legacy 9-column tabs still load with merge_window_sec=0; header in row 1).
 A Sheet is a Drive file, not a GCP resource, so Terraform cannot create it. Run this once per
 environment using either:
 
@@ -63,6 +64,19 @@ OBSOLETE_PROMPT_TABS: tuple[str, ...] = (
     "Prompt_v2.6_r01",
     "Prompt_v2.6_r02",
 )
+TAB2_TITLES: tuple[str, ...] = ("Tab2_Scheduled_Jobs", "Tab2_定时巡检配置表", "Scheduled_Jobs", "定时巡检配置表")
+TAB3_TITLES: tuple[str, ...] = ("Tab3_Golden_Eval", "Tab3_黄金集评测工作台", "Golden_Eval", "黄金集评测工作台")
+TAB4_TITLES: tuple[str, ...] = ("Tab4_Spot_Check", "Tab4_专项测试表", "Spot_Check", "专项测试表")
+# Exact names only (never a `Tab5` prefix): the country tab and the legacy Portal links tab are distinct.
+TAB5_COUNTRY_TITLES: tuple[str, ...] = ("Tab5_Country_Overrides", "Tab5_国家豁免配置表")
+LEGACY_PORTAL_LINKS_TITLES: tuple[str, ...] = ("Tab5_Portal_Links",)
+CONFIG_TAB_GROUPS: tuple[tuple[str, ...], ...] = (
+    TAB2_TITLES,
+    TAB3_TITLES,
+    TAB4_TITLES,
+    TAB5_COUNTRY_TITLES,
+    LEGACY_PORTAL_LINKS_TITLES,
+)
 _SHEET_URL_RE = re.compile(r"/spreadsheets/d/([A-Za-z0-9_-]+)")
 _FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 _TFVAR_LINE_RE = re.compile(r'^\s*([a-zA-Z0-9_]+)\s*=\s*"([^"]*)"')
@@ -79,10 +93,12 @@ def build_master_sheet_payload() -> dict[str, Any]:
     """Builds the canonical English Master SOP Sheet payload from `cctv_audit.prompt_manager`."""
     _import_cctv_audit()
     from cctv_audit.prompt_manager import (
+        COUNTRY_OVERRIDE_HEADERS,
         DEFAULT_CHAGEE_V25_RULES,
         DEFAULT_PROMPT_TAB_TITLE,
         DEFAULT_TAB3_SAMPLE_ROW,
         DEFAULT_TAB4_SAMPLE_ROW,
+        DEFAULT_TAB5_SAMPLE_ROWS,
         EVAL_WORKBENCH_HEADERS,
         SCHEDULED_RULE_HEADERS,
         SHEET_RULE_HEADER,
@@ -90,6 +106,7 @@ def build_master_sheet_payload() -> dict[str, Any]:
         TAB2_SCHEDULED_TITLE,
         TAB3_EVAL_TITLE,
         TAB4_SPOT_CHECK_TITLE,
+        TAB5_COUNTRY_OVERRIDES_TITLE,
         rules_to_sheet_rows,
     )
 
@@ -150,6 +167,7 @@ def build_master_sheet_payload() -> dict[str, Any]:
                         "auditor@example.com",
                         "PAUSED",
                         "Default example (not enabled)",
+                        "10",
                     ],
                     [
                         "SCHED-EXAMPLE-GCS",
@@ -161,6 +179,7 @@ def build_master_sheet_payload() -> dict[str, Any]:
                         "auditor@example.com",
                         "PAUSED",
                         "Default example (not enabled)",
+                        "10",
                     ],
                 ],
             },
@@ -176,6 +195,14 @@ def build_master_sheet_payload() -> dict[str, Any]:
                 "values": [
                     list(SHEET_RULE_HEADER),
                     list(DEFAULT_TAB4_SAMPLE_ROW),
+                ],
+            },
+            {
+                # M4 / Module 5: country override profiles (sample rows always PAUSED).
+                "title": TAB5_COUNTRY_OVERRIDES_TITLE,
+                "values": [
+                    list(COUNTRY_OVERRIDE_HEADERS),
+                    *[list(r) for r in DEFAULT_TAB5_SAMPLE_ROWS],
                 ],
             },
         ],
@@ -275,14 +302,68 @@ def load_snapshot(path: Path) -> list[dict[str, Any]]:
         values = tab.get("values")
         if not isinstance(values, list) or not values or not all(isinstance(r, list) for r in values):
             raise ValueError(f"{path}: tab {tab.get('title')!r} has no row data")
-        if tab["title"] in ("Tab3_Golden_Eval", "Tab3_黄金集评测工作台"):
-            if len(values[0]) not in (9, 10):
-                raise ValueError(
-                    f"{path}: eval workbench tab {tab['title']!r} must have 9 or 10 columns, got {len(values[0])}"
-                )
-        elif tab["title"] not in (TAB0_TITLE, LEGACY_TAB0_TITLE) and len(values[0]) != 9:
-            raise ValueError(f"{path}: rules tab {tab['title']!r} must have 9 columns, got {len(values[0])}")
+        allowed = allowed_column_widths(str(tab["title"]))
+        if allowed is None:
+            continue
+        if len(values[0]) not in allowed:
+            want = " or ".join(str(w) for w in allowed)
+            kind = (
+                "eval workbench"
+                if tab["title"] in TAB3_TITLES
+                else "config"
+                if tab["title"] in TAB2_TITLES or tab["title"] in TAB5_COUNTRY_TITLES
+                else "rules"
+            )
+            raise ValueError(
+                f"{path}: {kind} tab {tab['title']!r} must have {want} columns, got {len(values[0])}"
+            )
     return tabs
+
+
+def allowed_column_widths(title: str) -> tuple[int, ...] | None:
+    """Legal header widths per tab (design §4.1 T3/EC-7); `None` = not validated (Tab0, legacy links)."""
+    if title in (TAB0_TITLE, LEGACY_TAB0_TITLE) or title in LEGACY_PORTAL_LINKS_TITLES:
+        return None
+    if title in TAB5_COUNTRY_TITLES:
+        return (6,)
+    if title in TAB2_TITLES or title in TAB3_TITLES:
+        return (9, 10)
+    # Rules tabs (Prompt_* / Tab4): 10 columns (optional Col J `merge_window_sec`) or legacy 9 columns.
+    return (9, 10)
+
+
+def select_tabs_to_write(
+    tabs: list[dict[str, Any]],
+    *,
+    only_tabs: list[str] | None = None,
+    preserve_config_tabs: bool = False,
+    existing_titles: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Subset of snapshot `tabs` to (over)write on a live Sheet.
+
+    `--only-tabs A,B` keeps exactly those titles. `--preserve-config-tabs` drops every operator-owned
+    config tab (`Tab2`, `Tab3`, `Tab4`, `Tab5_Country_Overrides` incl. Chinese aliases, legacy
+    `Tab5_Portal_Links`) that already exists on the live Sheet, so its data rows survive an `--overwrite`;
+    a config tab missing from the Sheet is still created.
+    """
+    selected = list(tabs)
+    if only_tabs:
+        wanted = {t.strip() for t in only_tabs if t and t.strip()}
+        unknown = sorted(wanted - {str(t["title"]) for t in tabs})
+        if unknown:
+            raise ValueError(f"--only-tabs names tab(s) not in the snapshot: {unknown}")
+        selected = [t for t in selected if t["title"] in wanted]
+    if preserve_config_tabs:
+        existing = existing_titles or set()
+        kept: list[dict[str, Any]] = []
+        for t in selected:
+            title = str(t["title"])
+            group = next((g for g in CONFIG_TAB_GROUPS if title in g), None)
+            if group is not None and any(alias in existing for alias in group):
+                continue
+            kept.append(t)
+        selected = kept
+    return selected
 
 
 def _col_letter(col_idx_zero_based: int) -> str:
@@ -389,13 +470,266 @@ def _a1_quote(title: str) -> str:
     return "'" + title.replace("'", "''") + "'"
 
 
-def write_tabs(service: Any, sheet_id: str, tabs: list[dict[str, Any]], overwrite: bool) -> None:
+def _read_live_tab0_rows(service: Any, sheet_id: str, existing_titles: set[str]) -> list[list[str]] | None:
+    """Live Tab0 rows (A1:D30) or None when Tab0 is missing / unreadable."""
+    for title in (TAB0_TITLE, LEGACY_TAB0_TITLE):
+        if title not in existing_titles:
+            continue
+        try:
+            resp = (
+                service.spreadsheets()
+                .values()
+                .get(spreadsheetId=sheet_id, range=f"{_a1_quote(title)}!A1:D30")
+                .execute()
+            )
+        except Exception as exc:
+            print(f"warning: could not read live {title}: {exc}", file=sys.stderr)
+            return None
+        return [[str(c) for c in r] for r in (resp or {}).get("values", [])]
+    return None
+
+
+def _read_live_rows(service: Any, sheet_id: str, title: str, a1_range: str) -> list[list[Any]]:
+    """Live cells of `title`!`a1_range` (UNFORMATTED_VALUE, raw types kept); [] when empty."""
+    resp = (
+        service.spreadsheets()
+        .values()
+        .get(
+            spreadsheetId=sheet_id,
+            range=f"{_a1_quote(title)}!{a1_range}",
+            valueRenderOption="UNFORMATTED_VALUE",
+        )
+        .execute()
+    )
+    return [list(r) for r in (resp or {}).get("values", [])]
+
+
+def _has_data_rows(rows: list[list[Any]]) -> int:
+    """Number of Row 2+ rows holding at least one non-blank cell."""
+    return sum(1 for r in rows[1:] if any(str(c).strip() for c in r))
+
+
+def _utc_hour_to_sgt(value: Any) -> str | None:
+    """`"18"` / `18` / `18.0` (a whole UTC hour 0..23) -> `"02"` (same instant in SGT, UTC+8); None if not an hour."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        value = int(value)
+    text = str(value).strip()
+    if not re.fullmatch(r"\d{1,2}", text):
+        return None
+    hour = int(text)
+    if hour > 23:
+        return None
+    return f"{(hour + 8) % 24:02d}"
+
+
+def upgrade_preserved_tab2(service: Any, sheet_id: str, title: str) -> list[str]:
+    """In-place v1 -> v2 upgrade of a preserved `Tab2` (header row + Col D only; every other cell untouched).
+
+    * `D1 == Trigger_Hour_UTC` (case-insensitive): each data row's whole hour `0..23` in Col D becomes the
+      same instant in SGT (`(h + 8) % 24`, e.g. 18 UTC -> 02 SGT); a data row with a blank Col D (v1 default
+      02 UTC) becomes `10`; D1/E1 become `Trigger_Hour_SGT` / `Trigger_Minute_SGT`. Minutes are unchanged.
+    * Missing / blank `J1` becomes `Max_Concurrent_Stores` (blank data cells = default 10 at run time).
+    Writes only `A1:J1` (and `D2:D<N>` when converting) with `valueInputOption=RAW`; returns change notes.
+    """
+    rows = _read_live_rows(service, sheet_id, title, "A1:J200")
+    if not rows or not any(str(c).strip() for c in rows[0]):
+        return []
+    header = ([str(c).strip() for c in rows[0]] + [""] * 10)[:10]
+    new_header = list(header)
+    notes: list[str] = []
+    data: list[dict[str, Any]] = []
+    is_utc = header[3].lower() == "trigger_hour_utc"
+    if is_utc:
+        new_header[3] = "Trigger_Hour_SGT"
+        new_header[4] = "Trigger_Minute_SGT"
+        col_d: list[list[Any]] = []
+        converted = 0
+        for raw in rows[1:]:
+            padded = list(raw) + [""] * max(0, 10 - len(raw))
+            cell = padded[3]
+            is_data_row = any(str(c).strip() for c in padded[:8])
+            if not is_data_row:
+                col_d.append([cell])
+                continue
+            sgt = _utc_hour_to_sgt("2" if str(cell).strip() == "" else cell)
+            if sgt is None:
+                col_d.append([cell])  # not a whole hour: leave as-is (the service flags it in Last_Run_Status)
+                continue
+            col_d.append([sgt])
+            converted += 1
+        if col_d:
+            data.append({"range": f"{_a1_quote(title)}!D2:D{len(col_d) + 1}", "values": col_d})
+        notes.append(
+            f"{title}: Trigger_Hour_UTC -> Trigger_Hour_SGT ({converted} row(s) converted UTC+8, same run instant)"
+        )
+    if not header[9]:
+        new_header[9] = "Max_Concurrent_Stores"
+        notes.append(f"{title}: added Col J header Max_Concurrent_Stores (blank = default 10)")
+    if new_header == header:
+        return []
+    data.insert(0, {"range": f"{_a1_quote(title)}!A1:J1", "values": [new_header]})
+    service.spreadsheets().values().batchUpdate(
+        spreadsheetId=sheet_id, body={"valueInputOption": "RAW", "data": data}
+    ).execute()
+    return notes
+
+
+def upgrade_preserved_tab4(service: Any, sheet_id: str, title: str) -> list[str]:
+    """Adds the `J1 = merge_window_sec` header to a preserved 9-column `Tab4`; Row 2+ is never touched."""
+    rows = _read_live_rows(service, sheet_id, title, "A1:J1")
+    if not rows or not any(str(c).strip() for c in rows[0]):
+        return []
+    header = ([str(c).strip() for c in rows[0]] + [""] * 10)[:10]
+    if header[9]:
+        return []
+    service.spreadsheets().values().update(
+        spreadsheetId=sheet_id,
+        range=f"{_a1_quote(title)}!J1",
+        valueInputOption="RAW",
+        body={"values": [["merge_window_sec"]]},
+    ).execute()
+    return [f"{title}: added Col J header merge_window_sec (blank = 0, no merging)"]
+
+
+def _preserve_draft_prompt_tabs(
+    service: Any, sheet_id: str, tabs: list[dict[str, Any]], existing: set[str]
+) -> list[dict[str, Any]]:
+    """Drops header-only placeholder `Prompt_*` tabs (e.g. `Prompt_v1.1_Standard`) whose live tab already
+    holds the customer's draft rules, so `--overwrite --preserve-config-tabs` never wipes them."""
+    kept: list[dict[str, Any]] = []
+    for t in tabs:
+        title = str(t["title"])
+        if title.startswith("Prompt_") and len(t["values"]) <= 1 and title in existing:
+            try:
+                live = _read_live_rows(service, sheet_id, title, "A1:J500")
+            except Exception as exc:
+                print(f"warning: could not read live {title} ({exc}); keeping it untouched", file=sys.stderr)
+                continue
+            n = _has_data_rows(live)
+            if n:
+                print(f"--preserve-config-tabs: keeping {n} customer draft rule row(s) in {title}")
+                continue
+        kept.append(t)
+    return kept
+
+
+def prompt_tab_remap(existing: set[str], written: set[str]) -> dict[str, str]:
+    """Legacy `Prompt_*` tab names that will not exist as themselves after this run -> their new name.
+
+    Replays the `--overwrite` rename pass of `write_tabs` (in `LEGACY_TAB_RENAME_MAP` order): an old tab
+    is renamed when it exists, its new title is written and not already present. A renamed old tab, or
+    a legacy name with no live tab at all, maps to the new title; a legacy tab that stays is kept."""
+    after = set(existing)
+    remap: dict[str, str] = {}
+    for old, new in LEGACY_TAB_RENAME_MAP.items():
+        if new in written and old in after and new not in after:
+            after.discard(old)
+            after.add(new)
+    for old, new in LEGACY_TAB_RENAME_MAP.items():
+        if old.startswith("Prompt_") and old not in after:
+            remap[old] = new
+    return remap
+
+
+def _merge_live_tab0(
+    snapshot_rows: list[list[Any]],
+    live_rows: list[list[Any]],
+    prompt_remap: dict[str, str] | None = None,
+) -> tuple[list[list[str]], dict[str, str]]:
+    """Snapshot Tab0 with the operator's live choices kept: a non-blank live `Active_Value` (col B) wins,
+    live `Candidates` (col D, `|`-separated) are merged after the snapshot ones, and live-only rows (e.g.
+    `Candidate_Models_Discovered`) are appended. Returns `(rows, {key: kept live value})`.
+
+    On the `Active_Prompt_Version` row, live tab names are first mapped through `prompt_remap` (legacy
+    tabs renamed by this run, e.g. `Prompt_v2.5_Standard` -> `Prompt_v1.0_Standard`), and obsolete tabs
+    deleted by this run (`OBSOLETE_PROMPT_TABS`) are dropped from both B and D."""
+    remap = prompt_remap or {}
+
+    def _prompt_name(name: str) -> str:
+        name = remap.get(name.strip(), name.strip())
+        return "" if name in OBSOLETE_PROMPT_TABS else name
+
+    live = {str(r[0]).strip(): [str(c) for c in r] for r in live_rows[1:] if r and str(r[0]).strip()}
+    out: list[list[str]] = [[str(c) for c in snapshot_rows[0]]]
+    kept: dict[str, str] = {}
+    seen: set[str] = set()
+    for row in snapshot_rows[1:]:
+        new = [str(c) for c in row] + [""] * max(0, 4 - len(row))
+        key = new[0].strip()
+        seen.add(key)
+        lrow = live.get(key)
+        if lrow:
+            lrow = lrow + [""] * max(0, 4 - len(lrow))
+            is_prompt = key == "Active_Prompt_Version"
+            live_b = _prompt_name(lrow[1]) if is_prompt else lrow[1].strip()
+            if live_b and live_b != new[1].strip():
+                new[1] = live_b
+                kept[key] = new[1]
+            cands = [c.strip() for c in new[3].split("|") if c.strip()]
+            for c in (c.strip() for c in lrow[3].split("|")):
+                c = _prompt_name(c) if (is_prompt and c) else c
+                if c and c not in cands:
+                    cands.append(c)
+            new[3] = " | ".join(cands)
+        out.append(new[: max(len(row), 4)])
+    for key, lrow in live.items():
+        if key not in seen:
+            out.append(lrow)
+    return out, kept
+
+
+def write_tabs(
+    service: Any,
+    sheet_id: str,
+    tabs: list[dict[str, Any]],
+    overwrite: bool,
+    *,
+    preserve_config_tabs: bool = False,
+    scoped_only_tabs: bool = False,
+) -> list[dict[str, Any]]:
+    """Writes `tabs` to the live Sheet; returns the tabs actually written (see `select_tabs_to_write`).
+
+    Every side effect is scoped to the written tabs: legacy renames only target written titles (a
+    preserved Chinese config tab is never renamed); `scoped_only_tabs` (`--only-tabs`) skips the
+    obsolete-tab cleanup; and when `Tab0` is not written its live rows feed the model dropdowns so live
+    `Tab0` / `Tab3` validations keep their custom candidates.
+    """
     meta = service.spreadsheets().get(spreadsheetId=sheet_id, fields="sheets.properties").execute()
     existing = {s["properties"]["title"]: s["properties"]["sheetId"] for s in meta.get("sheets", [])}
+    preserved_live: list[tuple[str, str]] = []  # (snapshot title, live alias) of skipped config tabs
+    if preserve_config_tabs:
+        skipped = [t["title"] for t in tabs]
+        tabs = select_tabs_to_write(tabs, preserve_config_tabs=True, existing_titles=set(existing))
+        skipped = [t for t in skipped if t not in {x["title"] for x in tabs}]
+        if skipped:
+            print(f"--preserve-config-tabs: keeping live data of {skipped}")
+        for title in skipped:
+            group = next((g for g in CONFIG_TAB_GROUPS if title in g), ())
+            live = next((alias for alias in group if alias in existing), None)
+            if live is not None:
+                preserved_live.append((str(title), live))
+        tabs = _preserve_draft_prompt_tabs(service, sheet_id, tabs, set(existing))
+        # Keep the operator's live Tab0 choices (active prompt tab / models / custom candidates).
+        tab0_idx = next((i for i, t in enumerate(tabs) if t["title"] in (TAB0_TITLE, LEGACY_TAB0_TITLE)), None)
+        live_tab0 = _read_live_tab0_rows(service, sheet_id, set(existing)) if tab0_idx is not None else None
+        if tab0_idx is not None and live_tab0:
+            remap = prompt_tab_remap(set(existing), {str(t["title"]) for t in tabs})
+            merged, kept = _merge_live_tab0(tabs[tab0_idx]["values"], live_tab0, remap)
+            tabs = list(tabs)
+            tabs[tab0_idx] = {**tabs[tab0_idx], "values": merged}
+            if kept:
+                print(f"--preserve-config-tabs: keeping live Tab0 choices {kept}")
+    written_titles = {str(t["title"]) for t in tabs}
 
     if overwrite:
         rename_requests: list[dict[str, Any]] = []
         for old_title, new_title in LEGACY_TAB_RENAME_MAP.items():
+            if new_title not in written_titles:
+                continue
             if old_title in existing and new_title not in existing:
                 sheet_gid = existing.pop(old_title)
                 existing[new_title] = sheet_gid
@@ -423,18 +757,22 @@ def write_tabs(service: Any, sheet_id: str, tabs: list[dict[str, Any]], overwrit
     ]
     if requests:
         service.spreadsheets().batchUpdate(spreadsheetId=sheet_id, body={"requests": requests}).execute()
+        print(f"created new tab(s): {[r['addSheet']['properties']['title'] for r in requests]}")
+    if clashes:
+        print(f"refreshed tab(s) from the snapshot: {clashes}")
     for title in clashes:
         service.spreadsheets().values().clear(
             spreadsheetId=sheet_id, range=_a1_quote(title), body={}
         ).execute()
 
-    service.spreadsheets().values().batchUpdate(
-        spreadsheetId=sheet_id,
-        body={
-            "valueInputOption": "RAW",
-            "data": [{"range": f"{_a1_quote(t['title'])}!A1", "values": t["values"]} for t in tabs],
-        },
-    ).execute()
+    if tabs:
+        service.spreadsheets().values().batchUpdate(
+            spreadsheetId=sheet_id,
+            body={
+                "valueInputOption": "RAW",
+                "data": [{"range": f"{_a1_quote(t['title'])}!A1", "values": t["values"]} for t in tabs],
+            },
+        ).execute()
 
     # A brand-new spreadsheet starts with an empty "Sheet1"; drop it so Tab0 is the first tab.
     target_titles = {t["title"] for t in tabs}
@@ -447,7 +785,7 @@ def write_tabs(service: Any, sheet_id: str, tabs: list[dict[str, Any]], overwrit
             spreadsheetId=sheet_id, body={"requests": [{"deleteSheet": {"sheetId": placeholder[0]}}]}
         ).execute()
 
-    if overwrite:
+    if overwrite and not scoped_only_tabs:
         obsolete_ids = [
             sid
             for title, sid in existing.items()
@@ -459,6 +797,17 @@ def write_tabs(service: Any, sheet_id: str, tabs: list[dict[str, Any]], overwrit
                 body={"requests": [{"deleteSheet": {"sheetId": sid}} for sid in obsolete_ids]},
             ).execute()
 
+    # v1 -> v2 in-place header upgrade of preserved config tabs (data rows untouched except Tab2 UTC->SGT hours).
+    for snap_title, live_title in preserved_live:
+        if snap_title in TAB2_TITLES:
+            notes = upgrade_preserved_tab2(service, sheet_id, live_title)
+        elif snap_title in TAB4_TITLES:
+            notes = upgrade_preserved_tab4(service, sheet_id, live_title)
+        else:
+            notes = []
+        for note in notes:
+            print(f"upgraded in place: {note}")
+
     # Apply native Google Sheets dropdown & formula validations across Tab0, Prompt_*, and Tab2.
     _import_cctv_audit()
     from cctv_audit.prompt_manager import (
@@ -466,7 +815,13 @@ def write_tabs(service: Any, sheet_id: str, tabs: list[dict[str, Any]], overwrit
         model_dropdown_options,
     )
 
-    tab0_values = next((t["values"] for t in tabs if t["title"] in (TAB0_TITLE, LEGACY_TAB0_TITLE)), [])
+    tab0_values = next((t["values"] for t in tabs if t["title"] in (TAB0_TITLE, LEGACY_TAB0_TITLE)), None)
+    if tab0_values is None:
+        # Tab0 not rewritten: derive the dropdown candidates from the LIVE Tab0 so custom models survive.
+        tab0_values = _read_live_tab0_rows(service, sheet_id, set(existing))
+        if tab0_values is None:
+            print("Tab0 not written and live Tab0 unreadable: leaving existing data validations untouched")
+            return tabs
     updated_meta = service.spreadsheets().get(spreadsheetId=sheet_id, fields="sheets.properties").execute()
     val_requests = build_master_sheet_validation_requests(
         updated_meta, model_versions=model_dropdown_options(tab0_values)
@@ -475,6 +830,7 @@ def write_tabs(service: Any, sheet_id: str, tabs: list[dict[str, Any]], overwrit
         service.spreadsheets().batchUpdate(
             spreadsheetId=sheet_id, body={"requests": val_requests}
         ).execute()
+    return tabs
 
 
 def verify(service: Any, sheet_id: str, tabs: list[dict[str, Any]]) -> None:
@@ -869,8 +1225,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--share-with", action="append", default=[], help="Email, group:<email>, or domain:<domain> to share the newly created Sheet with as Editor (repeatable)")
     parser.add_argument("--update-tfvars", action="store_true", help="Write the created/target Sheet ID (and --impersonate-user if passed) into --tfvars master_prompt_sheet_id")
     parser.add_argument("--overwrite", action="store_true", help="Clear and rewrite tabs whose titles already exist")
+    parser.add_argument(
+        "--only-tabs",
+        default="",
+        help="Comma-separated snapshot tab titles to write (e.g. Prompt_v1.0_Standard); all other live tabs are left untouched",
+    )
+    parser.add_argument(
+        "--preserve-config-tabs",
+        action="store_true",
+        help=(
+            "With --overwrite on a live Sheet: never rewrite existing operator config tabs (Tab2, Tab3, Tab4, "
+            "Tab5_Country_Overrides, legacy Tab5_Portal_Links); only rule/pointer tabs are refreshed. Also keeps "
+            "draft rows of header-only Prompt_* placeholders (Prompt_v1.1_Standard) and the live Tab0 choices, and "
+            "upgrades a v1 Sheet in place (Tab2 Trigger_Hour_UTC -> Trigger_Hour_SGT, Col J headers on Tab2/Tab4; "
+            "missing tabs such as Tab5_Country_Overrides are created)"
+        ),
+    )
     parser.add_argument("--dry-run", action="store_true", help="Validate the snapshot only; do not call the API")
     args = parser.parse_args(argv)
+    only_tabs = [t.strip() for t in (args.only_tabs or "").split(",") if t.strip()]
 
     if args.local_only:
         xlsx_target = args.export_xlsx or DEFAULT_XLSX
@@ -978,8 +1351,16 @@ def main(argv: list[str] | None = None) -> int:
         overwrite_tabs = args.overwrite
 
     service = build("sheets", "v4", credentials=creds, cache_discovery=False)
-    write_tabs(service, sheet_id, tabs, overwrite_tabs)
-    verify(service, sheet_id, tabs)
+    write_set = select_tabs_to_write(tabs, only_tabs=only_tabs) if only_tabs else tabs
+    written = write_tabs(
+        service,
+        sheet_id,
+        write_set,
+        overwrite_tabs,
+        preserve_config_tabs=bool(args.preserve_config_tabs),
+        scoped_only_tabs=bool(only_tabs),
+    )
+    verify(service, sheet_id, written if written is not None else write_set)
     if args.update_tfvars and args.tfvars is not None:
         update_tfvars_sheet_id(args.tfvars, sheet_id, impersonate_user=args.impersonate_user)
         print(f"updated {args.tfvars}: master_prompt_sheet_id = \"{sheet_id}\"")

@@ -24,6 +24,7 @@ import io
 import json
 import logging
 import posixpath
+import random
 import re
 import shutil
 import subprocess
@@ -38,7 +39,17 @@ from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
 
 from .config import config
-from .gcp import WorkspaceAccessError
+from .gcp import (
+    EVIDENCE_UPLOAD_BACKOFF_SEC,
+    EVIDENCE_UPLOAD_DEADLINE_SEC,
+    EVIDENCE_UPLOAD_MAX_ATTEMPTS,
+    EVIDENCE_UPLOAD_MIN_REMAINING_SEC,
+    WorkspaceAccessError,
+    evidence_upload_attempt_timeout,
+    _sheet_cell_to_str,
+    evidence_upload_monotonic,
+    normalise_sheet_audit_id,
+)
 from .gcs_uri import GCS_SCHEME, is_gcs_target, normalize_gcs_target, split_generation
 from .video_ingestor import VideoMetadataItem, natural_video_sort_key
 
@@ -233,18 +244,44 @@ def build_incident_composite_key(
 def match_and_apply_tab1_reviews(
     raw_rows: Sequence[Sequence[Any]],
     updates: Sequence[Dict[str, Any]],
+    target_audit_id: str = "",
 ) -> Tuple[List[List[Any]], List[Tuple[int, str, str]]]:
     """Matches `updates` against `Tab 1` data rows (excluding header) by composite key.
 
+    Col A (`Audit ID`) is normalised via `normalise_sheet_audit_id` against `target_audit_id` and every
+    audit id referenced by `updates`, so Sheets-coerced ids (int `581475`, legacy `5814` for `005814`)
+    still match their hex `job_id`.
+
     Returns `(updated_rows, patches)` where each patch is `(sheet_row_1based, new_status, new_note)`.
     """
+    expected_ids: List[str] = []
+    for cand in (
+        target_audit_id,
+        *(
+            str(u.get("audit_id") or "") or str(u.get("incident_id") or "").split("::", 1)[0]
+            for u in updates
+        ),
+    ):
+        cand = str(cand or "").strip()
+        if cand and cand not in expected_ids:
+            expected_ids.append(cand)
+
+    def _norm_audit_id(raw_value: Any) -> str:
+        base = normalise_sheet_audit_id(raw_value)
+        for exp in expected_ids:
+            matched = normalise_sheet_audit_id(raw_value, expected_audit_id=exp)
+            if matched == exp:
+                return exp
+        return base
+
     padded_rows: List[List[Any]] = []
     base_key_counts: Dict[str, int] = {}
     full_key_to_idx: Dict[str, int] = {}
     base_key_to_indices: Dict[str, List[int]] = {}
 
     for idx, r in enumerate(raw_rows):
-        row = [str(c) for c in list(r)[:11]] + [""] * max(0, 11 - len(r))
+        row = [_sheet_cell_to_str(c) for c in list(r)[:11]] + [""] * max(0, 11 - len(r))
+        row[0] = _norm_audit_id(r[0]) if len(r) > 0 else ""
         try:
             row[6] = float(row[6] or 0.0)
         except (TypeError, ValueError):
@@ -864,12 +901,20 @@ class GcsStorageGateway:
         bucket, obj, _ = self._object_path_gen(gcs_uri)
         return bucket, obj
 
-    def download_object_bytes(self, gcs_uri: str, max_bytes: int = SOP_MAX_BYTES) -> bytes:
+    def download_object_bytes(
+        self, gcs_uri: str, max_bytes: int = SOP_MAX_BYTES, timeout_sec: Optional[float] = None
+    ) -> bytes:
         """Bytes of one GCS object, at most `max_bytes` (blocking; wrap in `asyncio.to_thread`).
 
         The object's `size` is checked from metadata before downloading, and the body length again
         after, so an oversized (or swapped-in) object is refused instead of filling memory.
+        `timeout_sec` (M2-L-01), when given, caps both socket timeouts (default 15s metadata / 30s body)
+        so a hung GCS read never outlives the caller's per-attempt Master Sheet budget.
         """
+        meta_timeout, media_timeout = 15.0, 30.0
+        if timeout_sec is not None:
+            cap = max(0.5, float(timeout_sec))
+            meta_timeout, media_timeout = min(meta_timeout, cap), min(media_timeout, cap)
         bucket, obj, generation = self._object_path_gen(gcs_uri)
         gen_q = f"&generation={generation}" if generation else ""
         shown = f"gs://{bucket}/{obj}" + (f"#{generation}" if generation else "")
@@ -877,7 +922,7 @@ class GcsStorageGateway:
             f"SOP configuration file `{shown}` exceeds the {max_bytes // (1024 * 1024)} MiB limit: please keep only Tab0 and rule tabs and re-upload"
         )
         status, body = self._request(
-            "GET", self._object_url(bucket, obj) + "?fields=size,generation" + gen_q, timeout=15.0
+            "GET", self._object_url(bucket, obj) + "?fields=size,generation" + gen_q, timeout=meta_timeout
         )
         if status < 400:
             try:
@@ -886,7 +931,7 @@ class GcsStorageGateway:
                 size = 0
             if size > max_bytes:
                 raise too_big
-            status, body = self._request("GET", self._media_url(bucket, obj) + gen_q, timeout=30.0)
+            status, body = self._request("GET", self._media_url(bucket, obj) + gen_q, timeout=media_timeout)
         if status in (401, 403, 404):
             who = self._principal()
             if status == 404 and generation:
@@ -1089,16 +1134,39 @@ class GcsStorageGateway:
         return f"gs://{bucket}/{sub}"
 
     async def upload_evidence_mp4(self, subfolder_id: str, local_path: Path) -> str:
+        """Uploads one evidence clip with up to 3 attempts inside a 165s monotonic budget (design §2.3).
+
+        Every attempt re-checks whether a resumed job already uploaded the object and re-opens the local
+        file, so a retry never streams from a half-consumed handle. 401/403/404 raise WorkspaceAccessError
+        at once (`_check`); other permanent 4xx stop the retries; 408/429/5xx, network errors and timeouts
+        are retried after `1s / 2s × U(0.8, 1.2)` (awaited on the event loop). Returns "" when the budget
+        is spent, strictly before the callers' 180s `asyncio.wait_for`.
+        """
         bucket, prefix = parse_gcs_uri(subfolder_id)
         _assert_not_internal_state_prefix(bucket, prefix)
         obj = f"{prefix}/{local_path.name}" if prefix else local_path.name
         uri = f"gs://{bucket}/{obj}"
-
-        def _up() -> str:
-            status, _ = self._request("GET", self._object_url(bucket, obj) + "?fields=name", timeout=15.0)
-            if status == 200:  # a resumed job already uploaded this clip
-                return build_gcs_console_object_url(uri)
+        try:
             size = local_path.stat().st_size
+        except OSError:
+            size = 0
+
+        def _attempt(attempt_timeout: float) -> Tuple[str, bool]:
+            """(console URL or "", retryable)."""
+            status, _ = self._request(
+                "GET", self._object_url(bucket, obj) + "?fields=name", timeout=min(10.0, attempt_timeout)
+            )
+            if status == 200:  # a resumed job (or an earlier attempt) already uploaded this clip
+                return build_gcs_console_object_url(uri), False
+            # M2-M-03: the POST only gets what is left of the shared deadline after the dedup GET.
+            rem_for_post = deadline - evidence_upload_monotonic()
+            if rem_for_post < 5.0:
+                logger.warning(
+                    "Skipping GCS upload of evidence clip %s: only %.1fs of the upload budget left",
+                    local_path.name, rem_for_post,
+                )
+                return "", True
+            post_timeout = max(2.0, min(attempt_timeout, rem_for_post - 2.0))
             with local_path.open("rb") as fh:
                 status, body = self._request(
                     "POST",
@@ -1106,16 +1174,45 @@ class GcsStorageGateway:
                     body=fh,
                     content_type="video/mp4",
                     content_length=size,
-                    timeout=120.0,
+                    timeout=post_timeout,
                 )
             if status in (401, 403, 404):
                 self._check(status, body, bucket, obj, "write")
             if status >= 400:
-                logger.warning("Failed to upload evidence clip %s to %s: HTTP %s", local_path.name, uri, status)
-                return ""
-            return build_gcs_console_object_url(uri)
+                retryable = status >= 500 or status in (408, 429)
+                logger.warning(
+                    "Failed to upload evidence clip %s to %s: HTTP %s%s",
+                    local_path.name, uri, status, "" if retryable else " (permanent, no retry)",
+                )
+                return "", retryable
+            return build_gcs_console_object_url(uri), False
 
-        return await asyncio.to_thread(_up)
+        deadline = evidence_upload_monotonic() + EVIDENCE_UPLOAD_DEADLINE_SEC
+        for attempt in range(EVIDENCE_UPLOAD_MAX_ATTEMPTS):
+            remaining = deadline - evidence_upload_monotonic()
+            if remaining < EVIDENCE_UPLOAD_MIN_REMAINING_SEC:
+                break
+            attempt_timeout = evidence_upload_attempt_timeout(remaining, size)
+            try:
+                url, retryable = await asyncio.to_thread(_attempt, attempt_timeout)
+            except WorkspaceAccessError:
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                url, retryable = "", True
+                logger.warning(
+                    "Transient error uploading evidence clip %s to %s (attempt %d/%d): %s",
+                    local_path.name, uri, attempt + 1, EVIDENCE_UPLOAD_MAX_ATTEMPTS, exc,
+                )
+            if url:
+                return url
+            if not retryable or attempt + 1 >= EVIDENCE_UPLOAD_MAX_ATTEMPTS:
+                break
+            backoff = EVIDENCE_UPLOAD_BACKOFF_SEC[min(attempt, len(EVIDENCE_UPLOAD_BACKOFF_SEC) - 1)]
+            sleep_s = backoff * random.uniform(0.8, 1.2)
+            if deadline - evidence_upload_monotonic() - sleep_s < EVIDENCE_UPLOAD_MIN_REMAINING_SEC:
+                break
+            await asyncio.sleep(sleep_s)
+        return ""
 
     async def create_dual_tab_report_sheet(
         self,
@@ -1400,6 +1497,18 @@ class RoutingStorageGateway:
 
     async def probe_write_access(self, folder_id: str) -> str:
         return await self._for(folder_id).probe_write_access(folder_id)
+
+    async def resolve_folder_ancestry(self, folder_id: str, max_depth: int = 8) -> tuple[list[str], bool]:
+        """Leaf-first folder names for country-profile matching (M4): `gs://` prefixes are split on `/`
+        locally (0 API calls); Drive folders walk cached parents via the Drive gateway."""
+        if is_gcs_target(folder_id):
+            from .prompt_manager import gcs_uri_ancestor_names
+
+            return gcs_uri_ancestor_names(folder_id)[: max(1, int(max_depth))], False
+        resolver = getattr(self._drive(), "resolve_folder_ancestry", None)
+        if not callable(resolver):
+            return [], True
+        return await resolver(folder_id, max_depth=max_depth)
 
     async def check_sheet_readable(self, sheet_id: str) -> str:
         if not (sheet_id or "").strip():

@@ -25,14 +25,14 @@ from pydantic import BaseModel, Field
 
 from .agentic_auditor import Finding, Status, TokenLedgerRow
 from .config import config
-from .gcp import resolve_chat_user_id
+from .gcp import WorkspaceConfigError, resolve_chat_user_id
 from .gcs_gateway import (
     build_gcs_console_folder_url,
     build_source_video_url,
     is_gcs_target,
     safe_storage_id_slug,
 )
-from .portal import build_portal_url
+from .portal import build_portal_url, build_tab1_col_h_description
 
 logger = logging.getLogger("cctv_audit.workspace_reporter")
 
@@ -100,6 +100,36 @@ class WorkspaceDriveSheetsGatewayProtocol(Protocol):
     ) -> int: ...
 
 
+BATCH_CARD_MAX_STORES = 15
+_BATCH_RUNNING_STATES = frozenset({"RUNNING", "DISPATCHING"})
+_BATCH_BLOCKED_STATES = frozenset({"FAILED", "REJECTED"})
+
+
+def _store_tokens(summary: dict) -> int:
+    """Store token total from either `ScheduledStoreTask.total_tokens` or `AuditJob.total_tokens_used`."""
+    return int(summary.get("total_tokens") or summary.get("total_tokens_used") or 0)
+
+
+def _select_top_priority_stores(store_summaries: List[dict], limit: int = BATCH_CARD_MAX_STORES) -> List[Tuple[int, dict]]:
+    """`(1-based original index, summary)` of the `limit` stores a supervisor must see first (design §2.5).
+
+    Order: failed / rejected stores first, then most `red_line_count`, most `violations_found`, most
+    `unverified_count`, then original order. Shared by the batch start and completion cards so a
+    `> 15` store batch never silently drops its riskiest stores past Google Chat's widget limit.
+    """
+    ranked = sorted(
+        enumerate(store_summaries, start=1),
+        key=lambda pair: (
+            0 if str(pair[1].get("state") or "").upper() in _BATCH_BLOCKED_STATES else 1,
+            -int(pair[1].get("red_line_count") or 0),
+            -int(pair[1].get("violations_found") or 0),
+            -int(pair[1].get("unverified_count") or 0),
+            pair[0],
+        ),
+    )
+    return ranked[: max(0, int(limit))]
+
+
 class WorkspaceReporter:
     """Writes permanent MP4 evidence clips and Dual-Tab Google Sheet directly into the user's Drive Folder."""
 
@@ -132,7 +162,12 @@ class WorkspaceReporter:
         findings: List[Finding],
         source_video_file_id: str = "",
     ) -> List[ViolationSheetRow]:
-        """Filters reportable findings (`Status.VIOLATION`) and enforces `PENDING_HUMAN_REVIEW` (`CON-007`)."""
+        """Filters reportable findings (`Status.VIOLATION`) and enforces `PENDING_HUMAN_REVIEW` (`CON-007`).
+
+        Col C stays `MM:SS (Slice#N @MM:SS)` and Col F stays `RED_LINE`/`NORMAL`; Col H (`index 7`) gets the
+        evidence text plus the §1.3 readable `📍 Clip ...` / `📍 Full 5m Source Video (...)` anchor line
+        (and `Observed: ... | To verify: ...` for `UNVERIFIED`) — design §3.5 / `R13-L-08`.
+        """
         rows: List[ViolationSheetRow] = []
         fallback_url = (
             build_source_video_url(source_video_file_id) if source_video_file_id else ""
@@ -150,7 +185,7 @@ class WorkspaceReporter:
                     disposition=clean.disposition.value,
                     severity=clean.severity.value,
                     confidence=clean.confidence,
-                    evidence_description=clean.evidence,
+                    evidence_description=build_tab1_col_h_description(clean),
                     evidence_drive_url=clean.evidence_drive_url or fallback_url,
                     human_review_status=INITIAL_REVIEW_STATUS,
                 )
@@ -187,21 +222,40 @@ class WorkspaceReporter:
         for video_name, findings in findings_by_video:
             updated_findings: List[Finding] = []
             for f in findings:
-                if f.evidence_clip_local_path and self._gateway is not None:
+                if (
+                    f.evidence_clip_local_path
+                    and not f.evidence_drive_url
+                    and f.clip_fallback_reason != "upload_failed"
+                    and self._gateway is not None
+                ):
                     clip_path = Path(f.evidence_clip_local_path)
                     if clip_path.exists():
-                        drive_url = await asyncio.wait_for(
-                            self._gateway.upload_evidence_mp4(
-                                evidence_subfolder_id, clip_path
-                            ),
-                            timeout=60.0,
-                        )
+                        # Gateway uploads are bounded by their own 165s deadline (< this 180s guard).
+                        # M2-H-02: a failed/timed-out clip upload degrades to `upload_failed` instead of
+                        # aborting the whole store report; quota/permission errors still fast-fail.
+                        try:
+                            drive_url = await asyncio.wait_for(
+                                self._gateway.upload_evidence_mp4(
+                                    evidence_subfolder_id, clip_path
+                                ),
+                                timeout=180.0,
+                            )
+                        except WorkspaceConfigError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "Evidence clip upload failed for %s (degrading to upload_failed): %r",
+                                clip_path.name, exc,
+                            )
+                            drive_url = ""
                         if drive_url:
                             f = f.model_copy(update={"evidence_drive_url": drive_url})
                             try:
                                 clip_path.unlink(missing_ok=True)
                             except Exception:
                                 pass
+                        else:
+                            f = f.model_copy(update={"clip_fallback_reason": "upload_failed"})
                 updated_findings.append(f)
             all_tab1_rows.extend(
                 self.build_tab1_rows(
@@ -243,12 +297,14 @@ class WorkspaceReporter:
         if suppress_notification:
             notified = False
         else:
+            unverified_rows = sum(1 for r in all_tab1_rows if str(r.disposition).upper() == "UNVERIFIED")
             notified = await self.send_completion_notification(
                 user_email=user_email,
                 audit_id=audit_id,
                 sheet_url=sheet_url,
-                violations_count=len(all_tab1_rows),
+                violations_count=len(all_tab1_rows) - unverified_rows,
                 total_tokens=sum(r.total_token_count for r in ledger_rows),
+                unverified_count=unverified_rows,
             )
 
         return AuditReportArtifact(
@@ -410,8 +466,13 @@ class WorkspaceReporter:
         sheet_url: str,
         violations_count: int,
         total_tokens: int,
+        unverified_count: int = 0,
     ) -> bool:
-        """Sends Google Chat Webhook completion alert with both the HTML Supervisor Workbench and Google Sheet."""
+        """Sends Google Chat Webhook completion alert with both the HTML Supervisor Workbench and Google Sheet.
+
+        `violations_count` is formal violations only; `unverified_count` is UNVERIFIED (Pending Manual Check)
+        items, rendered as `Violations: X | Pending Manual Check: Y` (design §1.3 / §3.6 `F-15`).
+        """
         enabled = self._is_notification_enabled()
         webhook_url = (
             await asyncio.to_thread(self._resolve_webhook_url_sync) if enabled else ""
@@ -457,18 +518,22 @@ class WorkspaceReporter:
                     "card": {
                         "header": {
                             "title": header_title,
-                            "subtitle": f"Found {violations_count} violation(s) pending review · Used {total_tokens:,} Tokens",
+                            "subtitle": (
+                                f"Violations: {violations_count} | Pending Manual Check: {unverified_count} "
+                                f"· Used {total_tokens:,} Tokens"
+                            ),
                         },
                         "sections": [
                             {
-                                "header": "3-Second Supervisor Review Workbench (in-page 20s clip playback, 1-click 48h corrective action notice & live Sheet write-back)",
+                                "header": "3-Second Supervisor Review Workbench (in-page adaptive evidence clip playback, 1-click 48h corrective action notice & live Sheet write-back)",
                                 "widgets": [
                                     {
                                         "decoratedText": {
                                             "topLabel": f"Job ID: {audit_id}",
                                             "text": (
                                                 f"<b>Initiated By</b>: {initiator_line}<br>"
-                                                f"<b>Violations Pending Review</b>: {violations_count} | "
+                                                f"<b>Violations</b>: {violations_count} | "
+                                                f"<b>Pending Manual Check</b>: {unverified_count} | "
                                                 f"<b>Total Tokens</b>: {total_tokens:,}"
                                             ),
                                         }
@@ -520,10 +585,11 @@ class WorkspaceReporter:
         chat_user_id = await asyncio.to_thread(resolve_chat_user_id, supervisor_email)
         initiator_line = f"<code>{supervisor_email}</code>"
         total_stores = len(store_summaries)
-        running_stores = sum(
-            1 for s in store_summaries if str(s.get("state") or "").upper() == "RUNNING"
-        )
-        failed_stores = total_stores - running_stores
+        # Persisted store states are upper-case strings (RUNNING / DISPATCHING / QUEUED / FAILED / REJECTED).
+        states = [str(s.get("state") or "RUNNING").upper() for s in store_summaries]
+        running_cnt = sum(1 for st in states if st in _BATCH_RUNNING_STATES)
+        queued_cnt = sum(1 for st in states if st == "QUEUED")
+        blocked_cnt = sum(1 for st in states if st in _BATCH_BLOCKED_STATES)
         total_videos = sum(int(s.get("video_count") or 0) for s in store_summaries)
 
         widgets: List[dict] = [
@@ -532,7 +598,8 @@ class WorkspaceReporter:
                     "topLabel": f"Batch ID: {batch_id}",
                     "text": (
                         f"<b>Supervisor</b>: {initiator_line}<br>"
-                        f"<b>Matched Stores</b>: {total_stores} total ({running_stores} started / {failed_stores} blocked by preflight) · {total_videos} new video(s)"
+                        f"<b>Matched Stores</b>: {total_stores} total ({running_cnt} running / {queued_cnt} queued / "
+                        f"{blocked_cnt} blocked by preflight) · {total_videos} new video(s)"
                     ),
                 }
             }
@@ -551,7 +618,12 @@ class WorkspaceReporter:
                 }
             )
 
-        for idx, st in enumerate(store_summaries, start=1):
+        shown = (
+            _select_top_priority_stores(store_summaries, limit=BATCH_CARD_MAX_STORES)
+            if total_stores > BATCH_CARD_MAX_STORES
+            else list(enumerate(store_summaries, start=1))
+        )
+        for idx, st in shown:
             fname = str(st.get("folder_name") or st.get("folder_id") or f"Store-{idx}")
             st_state = str(st.get("state") or "RUNNING").upper()
             v_cnt = int(st.get("video_count") or 0)
@@ -560,19 +632,28 @@ class WorkspaceReporter:
             skipped_low_res = list(st.get("skipped_low_res_videos") or [])
             skipped_note = (
                 f"<br>⚠️ Auto-skipped {len(skipped_low_res)} low-res (&lt;720P) video(s): {', '.join(skipped_low_res[:3])}"
-                if skipped_low_res and st_state == "RUNNING"
+                if skipped_low_res and st_state in _BATCH_RUNNING_STATES
                 else ""
             )
-            detail_txt = (
-                f"<b>{fname}</b> — {v_cnt} new video(s) (auditing in background){skipped_note}"
-                if st_state == "RUNNING"
-                else f"<b>{fname}</b> — ❌ Blocked by Preflight: {err_msg[:220] or 'See logs for details'}"
-            )
+            if st_state in _BATCH_RUNNING_STATES:
+                detail_txt = f"<b>{fname}</b> — {v_cnt} new video(s) (auditing in background){skipped_note}"
+            elif st_state == "QUEUED":
+                detail_txt = f"<b>{fname}</b> — {v_cnt} new video(s) · ⏳ Queued (waiting for concurrency slot)"
+            else:
+                detail_txt = f"<b>{fname}</b> — ❌ Blocked by Preflight: {err_msg[:220] or 'See logs for details'}"
             widgets.append(
                 {
                     "decoratedText": {
                         "topLabel": f"Store #{idx} · Job ID: {st_job_id} ({st_state})",
                         "text": detail_txt,
+                    }
+                }
+            )
+        if total_stores > BATCH_CARD_MAX_STORES:
+            widgets.append(
+                {
+                    "textParagraph": {
+                        "text": f"➕ ... and {total_stores - BATCH_CARD_MAX_STORES} more store(s) queued in background"
                     }
                 }
             )
@@ -641,7 +722,9 @@ class WorkspaceReporter:
         failed_stores = total_stores - succeeded_stores
         total_videos = sum(int(s.get("video_count") or 0) for s in store_summaries)
         total_violations = sum(int(s.get("violations_found") or 0) for s in store_summaries)
-        total_tokens = sum(int(s.get("total_tokens") or 0) for s in store_summaries)
+        total_unverified = sum(int(s.get("unverified_count") or 0) for s in store_summaries)
+        red_line_stores = sum(1 for s in store_summaries if int(s.get("red_line_count") or 0) > 0)
+        total_tokens = sum(_store_tokens(s) for s in store_summaries)
         total_cost_usd = sum(float(s.get("cost_usd") or 0.0) for s in store_summaries)
         batch_portal_url = build_portal_url(batch_id=batch_id)
 
@@ -652,7 +735,8 @@ class WorkspaceReporter:
                     "text": (
                         f"<b>Supervisor</b>: {initiator_line}<br>"
                         f"<b>Stores Covered</b>: {total_stores} total ({succeeded_stores} succeeded / {failed_stores} failed) · {total_videos} video(s)<br>"
-                        f"<b>Total Violations</b>: {total_violations} pending review | <b>Total Tokens</b>: {total_tokens:,} (~${total_cost_usd:.4f})"
+                        f"<b>Violations</b>: {total_violations} ({red_line_stores} store(s) with Red Lines) | "
+                        f"<b>Pending Manual Check</b>: {total_unverified} | <b>Total Tokens</b>: {total_tokens:,} (~${total_cost_usd:.4f})"
                     ),
                 }
             }
@@ -675,13 +759,20 @@ class WorkspaceReporter:
         if top_buttons:
             widgets.append({"buttonList": {"buttons": top_buttons}})
 
-        for idx, st in enumerate(store_summaries, start=1):
+        shown = (
+            _select_top_priority_stores(store_summaries, limit=BATCH_CARD_MAX_STORES)
+            if total_stores > BATCH_CARD_MAX_STORES
+            else list(enumerate(store_summaries, start=1))
+        )
+        for idx, st in shown:
             fname = str(st.get("folder_name") or st.get("folder_id") or f"Store-{idx}")
             st_state = str(st.get("state") or "DONE").upper()
             st_job_id = str(st.get("job_id") or "")
             v_cnt = int(st.get("video_count") or 0)
             viol_cnt = int(st.get("violations_found") or 0)
-            tok_cnt = int(st.get("total_tokens") or 0)
+            unv_cnt = int(st.get("unverified_count") or 0)
+            red_cnt = int(st.get("red_line_count") or 0)
+            tok_cnt = _store_tokens(st)
             s_url = str(st.get("report_sheet_url") or "")
             err_msg = str(st.get("error_message") or "").replace("\n", " ")
             skipped_low_res = list(st.get("skipped_low_res_videos") or [])
@@ -706,8 +797,10 @@ class WorkspaceReporter:
                 else "📊 Open Report Sheet"
             )
             if st_state == "DONE":
+                red_note = f" (🔴 {red_cnt} Red Line)" if red_cnt else ""
                 row_text = (
-                    f"<b>{fname}</b> — {v_cnt} video(s) | {viol_cnt} pending review | {tok_cnt:,} Tokens{skipped_note}"
+                    f"<b>{fname}</b> — {v_cnt} video(s) | Violations: {viol_cnt}{red_note} | "
+                    f"Pending Manual Check: {unv_cnt} | {tok_cnt:,} Tokens{skipped_note}"
                 )
             elif st_state == "REJECTED":
                 row_text = (
@@ -735,6 +828,17 @@ class WorkspaceReporter:
                     }
                 }
             )
+        if total_stores > BATCH_CARD_MAX_STORES:
+            widgets.append(
+                {
+                    "textParagraph": {
+                        "text": (
+                            f"➕ {total_stores - BATCH_CARD_MAX_STORES} additional store(s) completed cleanly — click "
+                            f"'🌐 Open Multi-Store HTML Review Workbench' above to inspect all {total_stores} stores"
+                        )
+                    }
+                }
+            )
 
         if succeeded_stores == total_stores:
             header_title = f"✅ Scheduled Auto-Audit Completed: {rule_name} ({rule_id})"
@@ -755,7 +859,10 @@ class WorkspaceReporter:
                     "card": {
                         "header": {
                             "title": header_title,
-                            "subtitle": f"Batch ID: {batch_id} · {total_stores} store(s) / {total_videos} video(s) · {total_violations} pending review",
+                            "subtitle": (
+                                f"Batch ID: {batch_id} · {total_stores} store(s) / {total_videos} video(s) · "
+                                f"{total_violations} violation(s) · {total_unverified} pending manual check"
+                            ),
                         },
                         "sections": [
                             {

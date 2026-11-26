@@ -16,23 +16,63 @@ Implements the two-step controlled workflow required by Gemini Enterprise's 602s
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 import logging
 from pathlib import Path
+import shutil
 import time
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Sequence, Set
 
 from .agentic_auditor import (
+    CROSS_VIDEO_ADJACENT_OSD_SEC,
+    FRAMEABLE,
+    PRIOR_TAIL_SEC,
     AgenticAuditor,
+    ClipWindow,
     Finding,
+    ResolvedPriorState,
     Status,
     TokenLedgerRow,
+    UnclosedCarryoverState,
+    aggregate_video_findings_by_rule,
+    is_aggregated_finding,
+    _osd_seconds,
+    _rule_key,
+    apply_clip_window,
+    build_evidence_clip_filename,
+    compute_cross_video_fallback_window,
+    compute_cross_video_stitch_window,
+    compute_single_video_clip_window,
+    max_clip_duration_for_rule,
+    cut_continuous_clip,
     deduplicate_overlapping_findings,
+    extract_video_tail,
+    mmss_to_seconds,
+    osd_clock_plus_seconds,
+    osd_clocks_contiguous,
+    probe_media_duration_sec,
+    rule_merge_window_map,
+    seconds_to_mmss,
+    serialize_carryover_payload,
+    split_violation_counts,
+    stitch_cross_video_clip,
+    supersede_prior_unverified,
 )
 from .config import config
 from .gcp import WorkspaceConfigError, gemini_timeout_ms_for_slice
 from .gcs_gateway import build_source_video_url, safe_storage_id_slug
 from .jobs import AuditJob, JobState, SegmentCheckpoint, UserScopedJobStore
-from .prompt_manager import PromptManager, PromptModelConfig, TAB4_SPOT_CHECK_TITLE
+from .prompt_manager import (
+    MasterSheetConfigError,
+    MasterSheetUnavailableError,
+    PromptManager,
+    PromptModelConfig,
+    TAB4_SPOT_CHECK_TITLE,
+    apply_country_override_to_prompt_config,
+    gcs_uri_ancestor_names,
+    resolve_country_override,
+)
+from .gcs_uri import is_gcs_target
 from .video_ingestor import (
     InspectFolderResponse,
     VideoIngestor,
@@ -59,6 +99,147 @@ def _slice_stall_timeout_sec(slice_duration_sec: float = 0.0) -> float:
     in-flight Gemini call before the SDK HTTP timeout (5-min slice: 750s -> 870s; 10-min: 1620s).
     """
     return max(600.0, gemini_timeout_ms_for_slice(slice_duration_sec) / 1000.0 + 120.0)
+
+
+def _rule_key_of(rule_id: str) -> str:
+    return _rule_key(rule_id)
+
+
+def _checkpoint_end_osd(ckpt: SegmentCheckpoint) -> str:
+    """End-of-slice OSD clock = calibrated start + slice length ('' when the start is unreadable)."""
+    start = getattr(ckpt, "calibrated_wall_clock_start", "") or ""
+    if not start:
+        return ""
+    return osd_clock_plus_seconds(start, float(getattr(ckpt, "slice_duration_sec", 0.0) or 0.0))
+
+
+def _carryover_from_checkpoint(ckpt: SegmentCheckpoint) -> str:
+    """Next-slice carryover payload (summary + structured states + end OSD) rebuilt from a checkpoint."""
+    return serialize_carryover_payload(
+        ckpt.carryover_state_summary, ckpt.unclosed_states, _checkpoint_end_osd(ckpt)
+    )
+
+
+@dataclass
+class _SliceEntry:
+    """One inferred slice in processing order (input of the cross-slice Filter 3 pass)."""
+
+    filename: str
+    ckpt: SegmentCheckpoint
+    findings: List[Finding] = field(default_factory=list)
+    resolved_prior_states: List[ResolvedPriorState] = field(default_factory=list)
+    # True when this slice's video already ran intra-video Filter 3 + dedup + Plan A aggregation
+    # before its clips were cut (so the report-time pass must not close its intra-video pairs again).
+    intra_video_closed: bool = False
+
+    def __post_init__(self) -> None:
+        self.findings = list(self.ckpt.findings)
+        self.resolved_prior_states = list(getattr(self.ckpt, "resolved_prior_states", []) or [])
+
+
+def _supersede_adjacent_slices(entries: Sequence[_SliceEntry], *, skip_closed_same_video: bool = False) -> int:
+    """Filter 3 (R13-M-04 ④): 1-to-1 closure of each slice's truncated UNVERIFIED rows by the NEXT
+    slice's confirmed origin rows or COMPLIANT `resolved_prior_states` (contiguous OSD clocks only).
+
+    With `skip_closed_same_video`, a pair of slices of one video already closed before its clips were
+    cut (`intra_video_closed`) is skipped, so a 1-to-1 closure never fires twice.
+    """
+    removed_total = 0
+    for pos in range(1, len(entries)):
+        prev_e, cur_e = entries[pos - 1], entries[pos]
+        if skip_closed_same_video:
+            same_video = prev_e.ckpt.file_id == cur_e.ckpt.file_id
+            if same_video and prev_e.intra_video_closed and cur_e.intra_video_closed:
+                continue
+            if not same_video and getattr(cur_e.ckpt, "prior_video_closed", False):
+                continue  # closed pre-aggregation against this video's raw origin rows
+        prev_ckpt, cur_ckpt = prev_e.ckpt, cur_e.ckpt
+        if not osd_clocks_contiguous(_checkpoint_end_osd(prev_ckpt), cur_ckpt.calibrated_wall_clock_start):
+            continue  # non-contiguous footage never closes the previous slice's UNVERIFIED
+        kept_prev, removed = supersede_prior_unverified(
+            prev_e.findings,
+            cur_e.findings,
+            cur_e.resolved_prior_states,
+            current_wall_clock_start=cur_ckpt.calibrated_wall_clock_start,
+        )
+        if removed:
+            prev_e.findings = kept_prev
+            removed_total += removed
+    return removed_total
+
+
+@dataclass
+class _PriorVideoContext:
+    """What a cross-video stitch needs from the previous video (F-24): its <=60s tail and last slice."""
+
+    filename: str
+    file_id: str
+    duration_sec: float
+    tail_path: Optional[Path]
+    tail_start_sec: float
+    last_slice: Optional[SegmentCheckpoint]
+    first_clock: str = ""
+
+
+@dataclass
+class _ClipContext:
+    job_id: str
+    video_item: VideoMetadataItem
+    vid_idx: int
+    source_path: Optional[Path]
+    source_duration_sec: float
+    evidence_dir: Path
+    work_dir: Path
+    evidence_subfolder_id: Optional[str]
+    prev_video: Optional[_PriorVideoContext]
+
+
+def _matching_unclosed_state(
+    finding: Finding, states: List[UnclosedCarryoverState]
+) -> Optional[UnclosedCarryoverState]:
+    key = _rule_key(finding.rule_id)
+    for s in states or []:
+        if _rule_key(s.rule_id) == key:
+            return s
+    return None
+
+
+def _videos_adjacent(prev: _PriorVideoContext, curr_clock: str) -> bool:
+    """OSD continuity between two consecutive videos (<= 120s gap); unknown clocks count as adjacent."""
+    prev_sec, curr_sec = _osd_seconds(prev.first_clock), _osd_seconds(curr_clock)
+    if prev_sec is None or curr_sec is None:
+        return True
+    prev_end = (prev_sec + int(round(prev.duration_sec))) % 86_400
+    gap = abs(curr_sec - prev_end)
+    return min(gap, 86_400 - gap) <= CROSS_VIDEO_ADJACENT_OSD_SEC
+
+
+def _download_gcs_object_to_path(gcs_uri: str, dest: Path, timeout_sec: float = 300.0) -> bool:
+    """Streams one GCS object (e.g. a checkpointed slice) to `dest` via the JSON API (blocking)."""
+    import shutil as _shutil
+    import urllib.parse
+    import urllib.request
+
+    import google.auth
+    import google.auth.transport.requests
+
+    from .gcs_gateway import parse_gcs_uri
+
+    bucket, obj = parse_gcs_uri(gcs_uri)
+    if not bucket or not obj:
+        return False
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/devstorage.read_only"])
+    creds.refresh(google.auth.transport.requests.Request())
+    url = (
+        f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket, safe='')}"
+        f"/o/{urllib.parse.quote(obj, safe='')}?alt=media"
+    )
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Authorization", f"Bearer {creds.token}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp, dest.open("wb") as out:
+        _shutil.copyfileobj(resp, out)
+    return dest.exists() and dest.stat().st_size > 0
 
 
 class AuditService:
@@ -124,8 +305,97 @@ class AuditService:
             rule_label = ",".join(rule_ids[:6]) + ("..." if len(rule_ids) > 6 else "")
             version_tag = f"{tab_override}[{rule_label}]" if rule_label else tab_override
             return cfg.model_copy(update={"active_prompt_version": version_tag})
-        return await self.prompt_manager.load_active_config(sheet_id=sop_src)
+        base_cfg = await self.prompt_manager.load_active_config(sheet_id=sop_src)
+        return await self._apply_country_profile(job, base_cfg, sop_src)
 
+    async def _resolve_job_ancestry(self, job: AuditJob) -> tuple[List[str], bool]:
+        """Leaf-first folder names of the job's store folder (design §4.2): persisted scheduled-discovery
+        ancestry when present, `gs://` `/` segments, else the gateway's cached Drive parent walk."""
+        if job.ancestor_names:
+            return list(job.ancestor_names), bool(job.ancestor_boundary_reached)
+        folder_id = job.folder_id or ""
+        if is_gcs_target(folder_id):
+            return gcs_uri_ancestor_names(folder_id), False
+        gateway = self.reporter._gateway
+        resolver = getattr(gateway, "resolve_folder_ancestry", None) if gateway is not None else None
+        if not callable(resolver):
+            return ([job.folder_name] if job.folder_name else []), True
+        try:
+            names, boundary = await asyncio.wait_for(resolver(folder_id, max_depth=8), timeout=30.0)
+        except Exception as exc:
+            logger.warning("Folder ancestry for job %s unavailable: %s", job.job_id, exc)
+            return ([job.folder_name] if job.folder_name else []), True
+        return list(names or []), bool(boundary)
+
+    async def _apply_country_profile(
+        self, job: AuditJob, base_cfg: PromptModelConfig, sop_src: str
+    ) -> PromptModelConfig:
+        """Overlays the matching `Tab5_Country_Overrides` profile (if any) onto the active config.
+
+        Test doubles without `load_country_overrides` keep the global baseline (R13-L-06)."""
+        loader = getattr(self.prompt_manager, "load_country_overrides", None)
+        if not callable(loader):
+            return base_cfg
+        try:
+            profiles = await loader(sop_src)
+        except Exception as exc:
+            logger.warning("Country overrides unavailable for job %s: %s", job.job_id, exc)
+            return base_cfg
+        if not profiles or not any(getattr(p, "enabled", False) for p in profiles):
+            return base_cfg
+        names, boundary = await self._resolve_job_ancestry(job)
+        profile, matched = resolve_country_override(names, profiles)
+        note = ""
+        if profile is None:
+            if matched.startswith("CONFLICT_DEFAULT:"):
+                note = matched
+            elif boundary:
+                note = "DEFAULT (ancestor boundary reached)"
+            return apply_country_override_to_prompt_config(base_cfg, None, match_note=note)
+        if boundary:
+            note = "ancestor boundary reached"
+        logger.info(
+            "Job %s matched country profile %s via folder %r (ancestry=%s)",
+            job.job_id,
+            profile.country_code,
+            matched,
+            names,
+        )
+        return apply_country_override_to_prompt_config(
+            base_cfg, profile, matched_folder=matched, match_note=note
+        )
+
+    async def _load_prompt_config_or_fail_job(
+        self, job: AuditJob, *, is_restart: bool = False, probe_model: bool = True
+    ) -> PromptModelConfig:
+        """`_load_prompt_config_for_job`, persisting a terminal FAILED job before re-raising when the Master
+        SOP source cannot be loaded (design §2.2.2 rows 4/7).
+
+        A configuration error (`MasterSheetConfigError`) sets `needs_operator_fix=True` so the watchdog never
+        retries it; a transient outage counts as one resume so `MAX_AUTO_RESUMES` bounds the retries. The
+        exception is re-raised so callers never report the audit as started.
+        """
+        try:
+            return await self._load_prompt_config_for_job(job, probe_model=probe_model)
+        except MasterSheetUnavailableError as exc:
+            is_cfg_err = isinstance(exc, MasterSheetConfigError) or bool(getattr(exc, "is_config_error", False))
+            failed = job.model_copy(
+                update={
+                    "state": JobState.FAILED,
+                    "completed_at": time.time(),
+                    "error_message": str(exc)[:500],
+                    "needs_operator_fix": is_cfg_err,
+                    "resume_count": job.resume_count + (1 if is_restart else 0),
+                }
+            )
+            try:
+                await self.jobs.save(failed)
+            except Exception as save_exc:  # never mask the root cause
+                logger.error("Could not persist FAILED state for job %s: %s", job.job_id, save_exc)
+            logger.error(
+                "Master SOP source unavailable for job %s (config_error=%s): %s", job.job_id, is_cfg_err, exc
+            )
+            raise
     async def preflight(
         self,
         *,
@@ -148,7 +418,12 @@ class AuditService:
         )
         await self.jobs.save(job)
 
-        setup_problem, detected_folder_name = await self._workspace_setup_problem_with_name(folder_id)
+        setup_res = await self._workspace_setup_problem_with_name(folder_id)
+        # Defensive: an adapter / double answering None (or a bare string) means "no setup problem detected".
+        if isinstance(setup_res, (tuple, list)) and len(setup_res) == 2:
+            setup_problem, detected_folder_name = str(setup_res[0] or ""), str(setup_res[1] or "")
+        else:
+            setup_problem, detected_folder_name = (str(setup_res) if isinstance(setup_res, str) else ""), ""
         if setup_problem:
             rejected = InspectFolderResponse(
                 folder_id=folder_id,
@@ -184,7 +459,7 @@ class AuditService:
                     sheet_id=config.effective_sop_source(folder_id),
                     probe_model=False,
                 )
-            except ValueError as exc:
+            except (ValueError, MasterSheetUnavailableError) as exc:
                 rejected = InspectFolderResponse(
                     folder_id=folder_id,
                     passed=False,
@@ -354,7 +629,7 @@ class AuditService:
         should_send_start = (
             not job.start_notification_sent and not is_restart and not job.batch_id
         )
-        prompt_cfg = await self._load_prompt_config_for_job(job)
+        prompt_cfg = await self._load_prompt_config_or_fail_job(job, is_restart=is_restart)
         audited_rule_ids = (
             [r.rule_id for r in prompt_cfg.rules]
             if (job.target_prompt_tab or "").strip()
@@ -365,7 +640,12 @@ class AuditService:
                 "state": JobState.RUNNING,
                 "active_model_version": prompt_cfg.active_model_version,
                 "active_prompt_version": prompt_cfg.active_prompt_version,
+                "prompt_source": prompt_cfg.prompt_source,
                 "audited_rule_ids": audited_rule_ids,
+                "country_code": str(getattr(prompt_cfg, "country_code", "") or ""),
+                "matched_country_folder": str(getattr(prompt_cfg, "matched_country_folder", "") or ""),
+                "country_exempt_items": list(getattr(prompt_cfg, "country_exempt_items", None) or []),
+                "country_match_note": str(getattr(prompt_cfg, "country_match_note", "") or ""),
                 "resume_count": job.resume_count + (1 if is_restart else 0),
                 "error_message": None,
                 "needs_operator_fix": False,
@@ -441,6 +721,16 @@ class AuditService:
                     logger.info(
                         "Cloud Run Worker HTTP connection dropped for job %s, but remote worker already completed it (state=DONE); skipping local fallback.",
                         job.job_id,
+                    )
+                    return
+                if latest.state == JobState.FAILED:
+                    # M2-M-01: the remote worker persisted a terminal FAILED (config error OR transient
+                    # error); never re-run it in-process in FAILED state -- the watchdog owns retries.
+                    logger.warning(
+                        "Cloud Run Worker failed job %s (needs_operator_fix=%s, error=%s); not re-running it locally.",
+                        job.job_id,
+                        latest.needs_operator_fix,
+                        latest.error_message,
                     )
                     return
                 if (
@@ -558,6 +848,362 @@ class AuditService:
             f"{label} did not return within {int(timeout_sec)} seconds and was terminated by the in-container watchdog (will automatically resume from the latest segment checkpoint)"
         )
 
+    async def _persist_segment_checkpoint(
+        self,
+        job: AuditJob,
+        completed_map: dict,
+        ckpt_key: str,
+        ckpt: SegmentCheckpoint,
+    ) -> AuditJob:
+        """Flushes one slice checkpoint to the job store, merging segments persisted by another worker
+        so checkpoints stay monotonic."""
+        latest_remote = await self.jobs.get(job.user_id, job.job_id)
+        if latest_remote is not None and latest_remote.completed_segments:
+            for r_key, r_ckpt in latest_remote.completed_segments.items():
+                completed_map.setdefault(r_key, r_ckpt)
+        completed_map[ckpt_key] = ckpt
+        base_job = latest_remote if latest_remote is not None else job
+        job = base_job.model_copy(
+            update={
+                "completed_segments": dict(completed_map),
+                "total_tokens_used": sum(
+                    c.ledger_row.total_token_count for c in completed_map.values()
+                ),
+            }
+        )
+        return await self.jobs.save(job)
+
+    async def _persist_segment_checkpoints(
+        self,
+        job: AuditJob,
+        completed_map: dict,
+        updates: Dict[str, SegmentCheckpoint],
+    ) -> AuditJob:
+        """Flushes several slice checkpoints of one video in ONE job save, so a crash never leaves a
+        video half post-processed (some slices aggregated + clipped, others still raw)."""
+        latest_remote = await self.jobs.get(job.user_id, job.job_id)
+        if latest_remote is not None and latest_remote.completed_segments:
+            for r_key, r_ckpt in latest_remote.completed_segments.items():
+                completed_map.setdefault(r_key, r_ckpt)
+        completed_map.update(updates)
+        base_job = latest_remote if latest_remote is not None else job
+        job = base_job.model_copy(
+            update={
+                "completed_segments": dict(completed_map),
+                "total_tokens_used": sum(
+                    c.ledger_row.total_token_count for c in completed_map.values()
+                ),
+            }
+        )
+        return await self.jobs.save(job)
+
+    async def _postprocess_video_and_clip(
+        self,
+        job: AuditJob,
+        completed_map: dict,
+        clip_ctx: _ClipContext,
+        video_keys: List[str],
+        prompt_cfg: PromptModelConfig,
+        prior_entry: Optional[_SliceEntry] = None,
+    ) -> tuple[AuditJob, List[SegmentCheckpoint]]:
+        """Store-report Plan A for one source video, while its source is still on local disk:
+        intra-video Filter 3 -> cross-slice dedup -> one formal Finding per rule -> ONE clip per row.
+
+        Every slice keeps its own `unclosed_states` / `resolved_prior_states` / `ledger_row`; each final
+        finding is stored on the slice it is anchored to (`segment_index`, else slice 0), and all slices
+        are persisted with `clips_completed=True, video_aggregated=True` in one save.
+        """
+        video_item = clip_ctx.video_item
+        ckpts = [completed_map[k] for k in video_keys]
+        entries = [_SliceEntry(video_item.filename, c) for c in ckpts]
+        updates: Dict[str, SegmentCheckpoint] = {}
+        prior_closed = False
+        if prior_entry is not None and entries and prior_entry.ckpt.file_id != video_item.file_id:
+            # Cross-video Filter 3 BEFORE aggregation: every raw origin row of this video's slice 0
+            # (e.g. Staff_A and Staff_B both confirmed) closes its own prior-video UNVERIFIED 1-to-1.
+            before = len(prior_entry.findings)
+            cross_removed = _supersede_adjacent_slices([prior_entry, entries[0]])
+            prior_closed = True
+            if cross_removed or len(prior_entry.findings) != before:
+                prior_key = f"{prior_entry.ckpt.file_id}:{prior_entry.ckpt.segment_index}"
+                updates[prior_key] = prior_entry.ckpt.model_copy(update={"findings": list(prior_entry.findings)})
+                prior_entry.ckpt = updates[prior_key]
+                logger.info(
+                    "Job %s cross-video superseded_unverified_count=%d (%s -> %s)",
+                    job.job_id,
+                    cross_removed,
+                    prior_entry.filename,
+                    video_item.filename,
+                )
+        superseded = _supersede_adjacent_slices(entries)
+        if superseded:
+            logger.info(
+                "Job %s %s intra-video superseded_unverified_count=%d", job.job_id, video_item.filename, superseded
+            )
+        rules = getattr(prompt_cfg, "rules", None) or []
+        deduped = deduplicate_overlapping_findings(
+            [f for e in entries for f in e.findings],
+            overlap_window_sec=float(config.segment_overlap_sec),
+            rule_merge_windows=rule_merge_window_map(rules),
+        )
+        source_ok = clip_ctx.source_path is not None and Path(clip_ctx.source_path).exists()
+        aggregated = aggregate_video_findings_by_rule(deduped, rules, reset_clips=source_ok)
+
+        by_seg: Dict[int, List[Finding]] = {c.segment_index: [] for c in ckpts}
+        first_seg = ckpts[0].segment_index
+        for f in aggregated:
+            by_seg[f.segment_index if f.segment_index in by_seg else first_seg].append(f)
+
+        new_ckpts: List[SegmentCheckpoint] = []
+        prev_slice_ckpt: Optional[SegmentCheckpoint] = None
+        for pos, (key, ckpt) in enumerate(zip(video_keys, ckpts)):
+            staged = ckpt.model_copy(update={"findings": by_seg.get(ckpt.segment_index, [])})
+            clipped = await self._materialize_and_upload_segment_clips(clip_ctx, staged, prev_slice_ckpt)
+            done_update: dict = {"findings": clipped, "clips_completed": True, "video_aggregated": True}
+            if pos == 0 and prior_closed:
+                done_update["prior_video_closed"] = True
+            done = staged.model_copy(update=done_update)
+            updates[key] = done
+            new_ckpts.append(done)
+            prev_slice_ckpt = ckpt
+        job = await self._persist_segment_checkpoints(job, completed_map, updates)
+        return job, new_ckpts
+
+    async def _resolve_prior_tail(
+        self, ctx: _ClipContext
+    ) -> tuple[Optional[Path], float, float, float]:
+        """(tail file, file origin sec, prior duration, prior last-slice offset) in one coordinate frame.
+
+        Prefers the cached `prev_video_tail.mp4` of the full prior source; on a resume without it, lazily
+        fetches the prior video's last checkpointed slice from GCS (`slice_gcs_uri`) and works in that
+        slice's local coordinates.
+        """
+        prev = ctx.prev_video
+        if prev is None:
+            return None, 0.0, 0.0, 0.0
+        last = prev.last_slice
+        last_offset = float(getattr(last, "slice_start_offset_sec", 0.0) or 0.0) if last else 0.0
+        if prev.tail_path is not None and prev.tail_path.exists():
+            prev_d = prev.duration_sec
+            if not last_offset and last is not None and last.segment_index > 0:
+                last_offset = max(0.0, prev_d - float(last.slice_duration_sec or 0.0))
+            return prev.tail_path, prev.tail_start_sec, prev_d, last_offset
+        slice_uri = (getattr(last, "slice_gcs_uri", "") or "") if last else ""
+        if not slice_uri.startswith("gs://"):
+            return None, 0.0, 0.0, 0.0
+        dest = ctx.work_dir / f"prev_last_slice_{safe_storage_id_slug(prev.file_id)}.mp4"
+        try:
+            if not dest.exists():
+                ok = await asyncio.wait_for(
+                    asyncio.to_thread(_download_gcs_object_to_path, slice_uri, dest), timeout=330.0
+                )
+                if not ok:
+                    return None, 0.0, 0.0, 0.0
+        except Exception as exc:
+            logger.warning("Job %s lazy fetch of prior slice %s failed: %s", ctx.job_id, slice_uri, exc)
+            return None, 0.0, 0.0, 0.0
+        slice_d = await probe_media_duration_sec(dest) or float(last.slice_duration_sec or 0.0)
+        return dest, 0.0, float(slice_d), 0.0
+
+    async def _materialize_and_upload_segment_clips(
+        self,
+        ctx: _ClipContext,
+        ckpt: SegmentCheckpoint,
+        prev_slice_ckpt: Optional[SegmentCheckpoint],
+    ) -> List[Finding]:
+        """Cuts adaptive continuous evidence clips (§3.4.2 / §3.4.3) for one slice's FRAMEABLE findings,
+        uploads them and returns the enriched findings. UNVERIFIED rows always bind the full source
+        video (Module 4); any clip/upload failure falls back to the source video with a reason."""
+        video_item = ctx.video_item
+        source_video_url = build_source_video_url(video_item.file_id)
+        gateway = self.reporter._gateway
+        out: List[Finding] = []
+        for f_item in ckpt.findings:
+            needs_clip = (
+                f_item.disposition in FRAMEABLE
+                and not f_item.clip_fallback_reason
+                and (not f_item.evidence_drive_url or f_item.evidence_drive_url == source_video_url)
+                and not f_item.evidence_clip_local_path
+            )
+            if needs_clip:
+                f_item = await self._cut_one_clip(ctx, ckpt, prev_slice_ckpt, f_item)
+            # A clip already cut by the auditor itself (direct `evidence_dir` callers / legacy doubles)
+            # is uploaded the same way.
+            if f_item.evidence_clip_local_path and gateway is not None and ctx.evidence_subfolder_id:
+                f_item = await self._upload_one_clip(ctx, ckpt, f_item)
+            if f_item.status == Status.VIOLATION and not f_item.evidence_drive_url and source_video_url:
+                f_item = f_item.model_copy(update={"evidence_drive_url": source_video_url})
+            out.append(f_item)
+        return out
+
+    async def _cut_one_clip(
+        self,
+        ctx: _ClipContext,
+        ckpt: SegmentCheckpoint,
+        prev_slice_ckpt: Optional[SegmentCheckpoint],
+        f_item: Finding,
+    ) -> Finding:
+        video_item = ctx.video_item
+        source = ctx.source_path
+        D = ctx.source_duration_sec
+        if source is None or not Path(source).exists():
+            return f_item.model_copy(update={"clip_fallback_reason": "source_unavailable"})
+        if D <= 0.0:
+            D = await probe_media_duration_sec(Path(source)) or 0.0
+        conf_global = f_item.confirm_global_offset_sec
+        act_global = float(f_item.global_offset_sec)
+        stitched_name = ""
+        origin_ts = f_item.origin_timestamp_in_clip
+        origin_video = ""
+        window: ClipWindow
+        # "非必要不超过 20 秒": 20s cap unless a causal-chain rule or a cross-slice origin.
+        clip_cap = max_clip_duration_for_rule(
+            f_item.rule_id, origin_from_prior_segment=f_item.origin_from_prior_segment
+        )
+        tail_file: Optional[Path] = None
+        tail_origin = 0.0
+        if f_item.origin_from_prior_segment and ckpt.segment_index > 0 and prev_slice_ckpt is not None:
+            # Same video, across a 600s slice boundary: one closed-form cut from the full source.
+            state = _matching_unclosed_state(f_item, prev_slice_ckpt.unclosed_states)
+            confirm = conf_global if conf_global is not None else act_global
+            if state is not None:
+                trig = mmss_to_seconds(state.trigger_timestamp_in_clip) or 0.0
+                prev_start = float(getattr(prev_slice_ckpt, "slice_start_offset_sec", 0.0) or 0.0)
+                origin_global = prev_start + trig
+                window = compute_single_video_clip_window(origin_global, confirm, D, max_duration_sec=clip_cap)
+                origin_ts = seconds_to_mmss(origin_global)
+            elif is_aggregated_finding(f_item) and act_global < confirm:
+                # Plan A row whose origin trigger state is unknown: still span every constituent item.
+                window = compute_single_video_clip_window(act_global, confirm, D, max_duration_sec=clip_cap)
+            else:
+                window = compute_single_video_clip_window(confirm, None, D, max_duration_sec=clip_cap)
+        elif f_item.origin_from_prior_segment and ckpt.segment_index == 0:
+            confirm = conf_global if conf_global is not None else act_global
+            prev = ctx.prev_video
+            state = (
+                _matching_unclosed_state(f_item, prev.last_slice.unclosed_states)
+                if prev is not None and prev.last_slice is not None
+                else None
+            )
+            if prev is None or state is None:
+                window = compute_cross_video_fallback_window(confirm, D, "missing_prior_tail")
+            else:
+                adjacent = _videos_adjacent(prev, ckpt.calibrated_wall_clock_start)
+                tail_file, tail_origin, prev_d, last_offset = (
+                    await self._resolve_prior_tail(ctx) if adjacent else (None, 0.0, prev.duration_sec, 0.0)
+                )
+                trig = mmss_to_seconds(state.trigger_timestamp_in_clip) or 0.0
+                window = compute_cross_video_stitch_window(
+                    prev_duration_sec=prev_d,
+                    prev_last_slice_offset_sec=last_offset,
+                    trigger_local_sec=trig,
+                    curr_duration_sec=D,
+                    conf_sec=confirm,
+                    prev_tail_available=tail_file is not None,
+                    adjacent=adjacent,
+                )
+                origin_video = prev.filename
+                # Prior-source (global) time of the trigger, whatever frame the stitch geometry used.
+                prev_slice_start = float(getattr(prev.last_slice, "slice_start_offset_sec", 0.0) or 0.0)
+                origin_ts = seconds_to_mmss(prev_slice_start + trig)
+                if window.mode == "stitch":
+                    stitched_name = prev.filename
+        else:
+            window = compute_single_video_clip_window(act_global, conf_global, D, max_duration_sec=clip_cap)
+
+        clip_name = build_evidence_clip_filename(
+            audit_id=ctx.job_id,
+            video_file_id=video_item.file_id,
+            segment_index=ckpt.segment_index,
+            rule_id=f_item.rule_id,
+            timestamp_in_clip=f_item.timestamp_in_clip,
+            evidence=f_item.evidence,
+            vid_idx=ctx.vid_idx,
+            is_xvid=bool(stitched_name),
+        )
+        clip_out = ctx.evidence_dir / clip_name
+        if window.mode == "stitch" and tail_file is not None:
+            prev_tail_start = max(0.0, window.clip_start - window.tail_ss)
+            ok = await stitch_cross_video_clip(
+                tail_file,
+                max(0.0, prev_tail_start - tail_origin) + window.tail_ss,
+                window.tail_dur,
+                Path(source),
+                window.head_dur,
+                clip_out,
+            )
+        else:
+            ok = await cut_continuous_clip(Path(source), window.clip_start, window.clip_duration, clip_out)
+        update: dict = {
+            "stitched_from_prior_video": stitched_name,
+            "origin_video_filename": origin_video,
+            "origin_timestamp_in_clip": origin_ts,
+        }
+        if f_item.origin_from_prior_segment and f_item.confirm_global_offset_sec is None:
+            # The model put the visible confirm moment in `timestamp_in_clip` (confirm left ''): record it
+            # as the confirm anchor so capped / stitched anchors print the true confirm moment.
+            update["confirm_global_offset_sec"] = act_global
+        if not ok:
+            update["clip_fallback_reason"] = "ffmpeg_or_duration_check_failed"
+            return f_item.model_copy(update=update)
+        if window.fallback_reason:
+            update["clip_fallback_reason"] = window.fallback_reason
+        update["evidence_clip_local_path"] = str(clip_out)
+        logger.info(
+            "Job %s clip %s: mode=%s dur=%.1fs capped_at_60s=%s",
+            ctx.job_id,
+            clip_name,
+            window.mode,
+            window.clip_duration,
+            window.capped_at_60s,
+        )
+        return apply_clip_window(f_item, window).model_copy(update=update)
+
+    async def _upload_one_clip(
+        self, ctx: _ClipContext, ckpt: SegmentCheckpoint, f_item: Finding
+    ) -> Finding:
+        clip_path = Path(f_item.evidence_clip_local_path or "")
+        if not clip_path.exists():
+            return f_item
+        upload_failed = False
+        try:
+            # The gateway bounds its own 3 attempts by a 165s monotonic deadline, so this 180s guard
+            # never abandons a still-uploading worker thread.
+            uploaded_url = await asyncio.wait_for(
+                self.reporter._gateway.upload_evidence_mp4(ctx.evidence_subfolder_id, clip_path),
+                timeout=180.0,
+            )
+            if uploaded_url:
+                f_item = f_item.model_copy(
+                    update={"evidence_drive_url": uploaded_url, "evidence_clip_local_path": None}
+                )
+                clip_path.unlink(missing_ok=True)
+            else:
+                upload_failed = True
+        except WorkspaceConfigError:
+            # Storage quota / access errors fail fast: stop before burning more tokens.
+            raise
+        except Exception as exc:
+            upload_failed = True
+            logger.warning(
+                "Job %s slice %s:%d clip upload warning: %s",
+                ctx.job_id,
+                ckpt.file_id,
+                ckpt.segment_index,
+                exc,
+            )
+        if upload_failed:
+            # M2-H-02: drop the abandoned temp clip so tmpfs is freed and the reporter never
+            # re-uploads it (a second 165s attempt).
+            f_item = f_item.model_copy(
+                update={"clip_fallback_reason": "upload_failed", "evidence_clip_local_path": None}
+            )
+            try:
+                clip_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return f_item
+
     async def _run_detached_audit(
         self, job: AuditJob, prompt_cfg: PromptModelConfig
     ) -> None:
@@ -569,6 +1215,7 @@ class AuditService:
         self._in_flight_jobs.add(job.job_id)
         hb_task = asyncio.create_task(self._intra_slice_heartbeat(job.user_id, job.job_id))
         completed_map = dict(job.completed_segments)
+        work_dir: Optional[Path] = None
         try:
             findings_by_video: List[tuple[str, List[Finding]]] = []
             ledger_rows: List[TokenLedgerRow] = []
@@ -601,21 +1248,30 @@ class AuditService:
                 )
 
             carryover = ""
-            for video_item in videos:
-                video_findings: List[Finding] = []
+            prev_ctx: Optional[_PriorVideoContext] = None
+            slice_entries: List[_SliceEntry] = []
+            for vid_idx, video_item in enumerate(videos):
                 win_list = calculate_sliding_windows(
                     video_item.duration_sec,
                     config.segment_duration_sec,
                     config.segment_overlap_sec,
                 )
-                all_segments_cached = all(
-                    f"{video_item.file_id}:{idx}" in completed_map
-                    for idx in range(len(win_list))
+                num_windows = len(win_list)
+                seg_keys = [f"{video_item.file_id}:{idx}" for idx in range(num_windows)]
+                # R13-M-03: a fully-inferred video whose clips were not all uploaded still needs its
+                # source (clip-only resume: 0 FFmpeg window slicing, 0 Gemini calls).
+                all_inferred = all(k in completed_map for k in seg_keys)
+                any_clips_incomplete = any(
+                    not getattr(completed_map[k], "clips_completed", True)
+                    for k in seg_keys
+                    if k in completed_map
                 )
-                
+                need_source_download = (not all_inferred) or any_clips_incomplete
+                needs_tail_for_next = vid_idx + 1 < len(videos)
+
+                source_path: Optional[Path] = None
                 sliced_segments: List[VideoSliceSegment] = []
-                if not all_segments_cached:
-                    # Materialise the real source media only when at least one slice still needs execution
+                if need_source_download:
                     source_path = await self._await_with_bounded_cleanup(
                         self.ingestor.materialise_source(
                             video_item, work_dir / video_item.filename
@@ -623,21 +1279,36 @@ class AuditService:
                         timeout_sec=SLICE_STALL_TIMEOUT_SEC,
                         label=f"Job {job.job_id} materialise_source({video_item.filename})",
                     )
-                    # Slice the source media using FFmpeg
-                    sliced_segments = await self._await_with_bounded_cleanup(
-                        self.ingestor.slice_and_strip_audio(
-                            source_path, video_item, work_dir, timeout_sec=SLICE_STALL_TIMEOUT_SEC
-                        ),
-                        timeout_sec=SLICE_STALL_TIMEOUT_SEC,
-                        label=f"Job {job.job_id} slice_and_strip_audio({video_item.filename})",
-                    )
+                    if not all_inferred:
+                        sliced_segments = await self._await_with_bounded_cleanup(
+                            self.ingestor.slice_and_strip_audio(
+                                source_path, video_item, work_dir, timeout_sec=SLICE_STALL_TIMEOUT_SEC
+                            ),
+                            timeout_sec=SLICE_STALL_TIMEOUT_SEC,
+                            label=f"Job {job.job_id} slice_and_strip_audio({video_item.filename})",
+                        )
+                source_duration = float(video_item.duration_sec or 0.0)
+                if source_duration <= 0.0 and source_path is not None:
+                    source_duration = float(await probe_media_duration_sec(Path(source_path)) or 0.0)
+                clip_ctx = _ClipContext(
+                    job_id=job.job_id,
+                    video_item=video_item,
+                    vid_idx=vid_idx,
+                    source_path=source_path,
+                    source_duration_sec=source_duration,
+                    evidence_dir=evidence_dir,
+                    work_dir=work_dir,
+                    evidence_subfolder_id=evidence_subfolder_id,
+                    prev_video=prev_ctx,
+                )
 
+                prev_slice_ckpt: Optional[SegmentCheckpoint] = None
+                # Phase 1 (per slice): inference only, checkpointed with `clips_completed=False` (F-06).
                 for idx, (s_sec, e_sec) in enumerate(win_list):
                     ckpt_key = f"{video_item.file_id}:{idx}"
                     if ckpt_key in completed_map:
                         ckpt = completed_map[ckpt_key]
-                        carryover = ckpt.carryover_state_summary
-                        video_findings.extend(ckpt.findings)
+                        carryover = _carryover_from_checkpoint(ckpt)
                         ledger_rows.append(ckpt.ledger_row)
                         logger.info(
                             "Job %s resumed segment %s from GCS checkpoint (0 duplicate tokens)",
@@ -656,7 +1327,7 @@ class AuditService:
                     if self.jobs._should_sync_live_gcs() and self.jobs._gcs_bucket:
                         gcs_obj_name = f"jobs/media/{job.job_id}/{safe_storage_id_slug(video_item.file_id)}/seg_{idx}.mp4"
                         logger.info("Offloading video slice %s to gs://%s/%s to bypass 256MB inline constraints", ckpt_key, self.jobs._gcs_bucket, gcs_obj_name)
-                        
+
                         def _upload_media() -> None:
                             import urllib.parse
                             import urllib.request
@@ -685,6 +1356,8 @@ class AuditService:
                         # 600s GFE gateway timeout (504 DEADLINE_EXCEEDED), tenacity Retry #1 inside
                         # `generate_content_with_retry` still gets a full slice budget (~750s) instead
                         # of being terminated at 875s (~274s into Retry #1, seconds before finishing).
+                        # Evidence clips are NOT cut inside this watchdog (evidence_dir=None): they are
+                        # cut from the full source after the checkpoint below (F-06).
                         win_res, ledger = await self._await_with_bounded_cleanup(
                             self.auditor.analyze_segment(
                                 audit_id=job.job_id,
@@ -692,106 +1365,136 @@ class AuditService:
                                 segment=seg,
                                 prompt_cfg=prompt_cfg,
                                 prior_carryover_summary=carryover,
-                                evidence_dir=evidence_dir,
+                                evidence_dir=None,
                             ),
                             timeout_sec=_slice_stall_timeout_sec(seg.end_offset_sec - seg.start_offset_sec) * 2.0,
                             label=f"Job {job.job_id} slice {ckpt_key}",
                         )
                     finally:
-                        # Free the slice MP4 from /tmp (tmpfs RAM) immediately after evidence clips are cut
+                        # Free the slice MP4 from /tmp (tmpfs RAM) right after inference
                         try:
                             if seg.local_path and seg.local_path.exists():
                                 seg.local_path.unlink(missing_ok=True)
                         except Exception:
                             pass
 
-                    # Upload 20s evidence .mp4 clips to Google Drive BEFORE saving SegmentCheckpoint
-                    # so that if a container restarts and resumes from GCS, every finding in the
-                    # checkpoint already holds its permanent playable Drive video link.
-                    enriched_slice_findings: List[Finding] = []
-                    source_video_url = build_source_video_url(video_item.file_id)
-                    for f_item in win_res.findings:
-                        if (
-                            f_item.evidence_clip_local_path
-                            and self.reporter._gateway is not None
-                            and evidence_subfolder_id
-                        ):
-                            clip_path = Path(f_item.evidence_clip_local_path)
-                            if clip_path.exists():
-                                try:
-                                    uploaded_url = await asyncio.wait_for(
-                                        self.reporter._gateway.upload_evidence_mp4(
-                                            evidence_subfolder_id, clip_path
-                                        ),
-                                        timeout=60.0,
-                                    )
-                                    if uploaded_url:
-                                        f_item = f_item.model_copy(
-                                            update={"evidence_drive_url": uploaded_url}
-                                        )
-                                        clip_path.unlink(missing_ok=True)
-                                except Exception as exc:
-                                    logger.warning(
-                                        "Job %s slice %s clip upload warning: %s",
-                                        job.job_id,
-                                        ckpt_key,
-                                        exc,
-                                    )
-                        if (
-                            f_item.status == Status.VIOLATION
-                            and not f_item.evidence_drive_url
-                            and source_video_url
-                        ):
-                            f_item = f_item.model_copy(
-                                update={"evidence_drive_url": source_video_url}
-                            )
-                        enriched_slice_findings.append(f_item)
-
-                    win_res = win_res.model_copy(
-                        update={"findings": enriched_slice_findings}
-                    )
-                    carryover = win_res.carryover_state_summary
-                    video_findings.extend(win_res.findings)
-                    ledger_rows.append(ledger)
-
-                    # Flush durable per-slice checkpoint to GCS immediately, merging any segments
-                    # already persisted by another worker so checkpoints are monotonic.
-                    latest_remote = await self.jobs.get(job.user_id, job.job_id)
-                    if latest_remote is not None and latest_remote.completed_segments:
-                        for r_key, r_ckpt in latest_remote.completed_segments.items():
-                            completed_map.setdefault(r_key, r_ckpt)
-                    completed_map[ckpt_key] = SegmentCheckpoint(
+                    # Phase 1 (F-06): persist inference BEFORE clip cutting/uploading, so a crash or a
+                    # slow upload never re-bills Gemini for this slice.
+                    ckpt = SegmentCheckpoint(
                         file_id=video_item.file_id,
                         filename=video_item.filename,
                         segment_index=idx,
-                        carryover_state_summary=carryover,
-                        findings=win_res.findings,
+                        carryover_state_summary=win_res.carryover_state_summary,
+                        findings=list(win_res.findings),
                         ledger_row=ledger,
+                        end_of_clip_verification=getattr(win_res, "end_of_clip_verification", "") or "",
+                        resolved_prior_states=list(getattr(win_res, "resolved_prior_states", []) or []),
+                        unclosed_states=list(getattr(win_res, "unclosed_states", []) or []),
+                        slice_gcs_uri=seg.gcs_uri or "",
+                        slice_duration_sec=float(e_sec - s_sec),
+                        slice_start_offset_sec=float(s_sec),
+                        calibrated_wall_clock_start=getattr(win_res, "calibrated_wall_clock_start", "") or "",
+                        clips_completed=False,
                     )
-                    base_job = latest_remote if latest_remote is not None else job
-                    job = base_job.model_copy(
-                        update={
-                            "completed_segments": dict(completed_map),
-                            "total_tokens_used": sum(
-                                c.ledger_row.total_token_count for c in completed_map.values()
-                            ),
-                        }
-                    )
-                    job = await self.jobs.save(job)
+                    job = await self._persist_segment_checkpoint(job, completed_map, ckpt_key, ckpt)
+                    carryover = _carryover_from_checkpoint(ckpt)
+                    ledger_rows.append(ledger)
 
-                # Free downloaded raw source media in work_dir once all its slices are completed
+                # Phase 2 (per video, source still on disk): intra-video Filter 3 + dedup + Plan A
+                # per-(video, rule_id) aggregation, THEN one clip per final row (resume-safe).
+                video_ckpts = [completed_map[k] for k in seg_keys if k in completed_map]
+                if any(not getattr(c, "clips_completed", True) for c in video_ckpts):
+                    job, video_ckpts = await self._postprocess_video_and_clip(
+                        job,
+                        completed_map,
+                        clip_ctx,
+                        seg_keys,
+                        prompt_cfg,
+                        prior_entry=slice_entries[-1] if slice_entries else None,
+                    )
+                    intra_closed = True
+                    logger.info(
+                        "Job %s post-processed + clipped %s (%d slices, 0 duplicate Gemini calls)",
+                        job.job_id,
+                        video_item.filename,
+                        len(video_ckpts),
+                    )
+                else:
+                    intra_closed = bool(video_ckpts) and all(
+                        getattr(c, "video_aggregated", False) for c in video_ckpts
+                    )
+                for c in video_ckpts:
+                    entry = _SliceEntry(video_item.filename, c)
+                    entry.intra_video_closed = intra_closed
+                    slice_entries.append(entry)
+                prev_slice_ckpt = video_ckpts[-1] if video_ckpts else None
+
+                # Keep only a <=60s silent tail of this video for a cross-video stitch (F-24), then free
+                # the multi-GB source.
+                tail_path: Optional[Path] = None
+                tail_start = 0.0
+                if (
+                    needs_tail_for_next
+                    and source_path is not None
+                    and prev_slice_ckpt is not None
+                    and prev_slice_ckpt.unclosed_states
+                ):
+                    tail_out = work_dir / "prev_video_tail.mp4"
+                    try:
+                        tail_out.unlink(missing_ok=True)
+                        got = await extract_video_tail(source_path, source_duration, tail_out)
+                        if got is not None:
+                            tail_path, tail_start = tail_out, got
+                    except Exception as exc:
+                        logger.warning("Job %s prior-video tail extraction failed: %s", job.job_id, exc)
+                first_ckpt = completed_map.get(seg_keys[0]) if seg_keys else None
+                prev_ctx = _PriorVideoContext(
+                    filename=video_item.filename,
+                    file_id=video_item.file_id,
+                    duration_sec=source_duration,
+                    tail_path=tail_path,
+                    tail_start_sec=tail_start,
+                    last_slice=prev_slice_ckpt,
+                    first_clock=(first_ckpt.calibrated_wall_clock_start if first_ckpt else ""),
+                )
+
+                # Free downloaded raw source media in work_dir once all its slices are completed,
+                # and any lazily fetched prior-video slice (only the NEXT video may stitch onto this one).
                 try:
                     downloaded_src = work_dir / video_item.filename
                     if downloaded_src.exists() and downloaded_src != video_item.local_path:
                         downloaded_src.unlink(missing_ok=True)
+                    for stale in work_dir.glob("prev_last_slice_*.mp4"):
+                        stale.unlink(missing_ok=True)
                 except Exception:
                     pass
 
-                deduped_findings = deduplicate_overlapping_findings(
-                    video_findings,
-                    overlap_window_sec=float(config.segment_overlap_sec),
-                )
-                findings_by_video.append((video_item.filename, deduped_findings))
+            # Filter 3 (R13-M-04 ④): 1-to-1 closure of the previous slice's truncated UNVERIFIED rows
+            # by this slice's confirmed origin rows or COMPLIANT `resolved_prior_states`.
+            # Intra-video pairs already closed before clip cutting are skipped (cross-video pairs and
+            # legacy un-aggregated checkpoints are closed here).
+            superseded_total = _supersede_adjacent_slices(slice_entries, skip_closed_same_video=True)
+            if superseded_total:
+                logger.info("Job %s superseded_unverified_count=%d", job.job_id, superseded_total)
+
+            per_video: dict[str, List[Finding]] = {}
+            per_video_closed: dict[str, bool] = {}
+            for entry in slice_entries:
+                per_video.setdefault(entry.filename, []).extend(entry.findings)
+                per_video_closed[entry.filename] = per_video_closed.get(entry.filename, True) and entry.intra_video_closed
+            report_rules = getattr(prompt_cfg, "rules", None) or []
+            for video_item in videos:
+                video_findings = per_video.get(video_item.filename, [])
+                if not per_video_closed.get(video_item.filename, False):
+                    # Legacy / un-aggregated checkpoints: dedup here (already done pre-clip otherwise).
+                    video_findings = deduplicate_overlapping_findings(
+                        video_findings,
+                        overlap_window_sec=float(config.segment_overlap_sec),
+                        rule_merge_windows=rule_merge_window_map(report_rules),
+                    )
+                # Idempotent Plan A guard: at most 1 formal Finding per (video, rule_id) reaches Tab1.
+                video_findings = aggregate_video_findings_by_rule(video_findings, report_rules, reset_clips=False)
+                findings_by_video.append((video_item.filename, video_findings))
 
             spot_rule_ids = (
                 list(job.audited_rule_ids or [r.rule_id for r in prompt_cfg.rules])
@@ -807,13 +1510,22 @@ class AuditService:
                 suppress_notification=bool(getattr(job, "batch_id", "")),
                 audited_rule_ids=spot_rule_ids,
             )
+            # F-15: post-dedup split counts (formal CONFIRMED+SUSPECTED vs Pending Manual Check).
+            final_findings = [f for _name, fs in findings_by_video for f in fs]
+            if spot_rule_ids is not None:
+                allowed = {_rule_key_of(r) for r in spot_rule_ids}
+                final_findings = [f for f in final_findings if _rule_key_of(f.rule_id) in allowed]
+            formal_cnt, unverified_cnt, red_cnt = split_violation_counts(final_findings)
             done_job = job.model_copy(
                 update={
                     "state": JobState.DONE,
                     "completed_segments": dict(completed_map),
                     "report_sheet_url": report.report_sheet_url,
                     "total_tokens_used": sum(r.total_token_count for r in ledger_rows),
-                    "violations_found": report.violation_rows_count,
+                    "violations_found": formal_cnt,
+                    "unverified_count": unverified_cnt,
+                    "red_line_count": red_cnt,
+                    "counts_split_v2": True,
                     "error_message": None,
                 }
             )
@@ -850,6 +1562,11 @@ class AuditService:
         finally:
             self._in_flight_jobs.discard(job.job_id)
             hb_task.cancel()
+            # §3.4.3: the per-job work dir (prior-video tail, lazily fetched slices, evidence clips,
+            # aborted sources/slices) lives on Cloud Run's RAM-backed /tmp: always free it. A resume
+            # re-materialises whatever it needs from the source / GCS checkpoints.
+            if work_dir is not None:
+                shutil.rmtree(work_dir, ignore_errors=True)
 
     async def sweep_and_resume_stale_jobs(
         self,
@@ -889,11 +1606,22 @@ class AuditService:
                 len(candidate.completed_segments),
                 candidate.resume_count,
             )
-            resumed = await self.start_audit(
-                user_id=candidate.user_id,
-                job_id=candidate.job_id,
-                wait_for_completion=wait_for_completion,
-            )
+            try:
+                resumed = await self.start_audit(
+                    user_id=candidate.user_id,
+                    job_id=candidate.job_id,
+                    wait_for_completion=wait_for_completion,
+                )
+            except Exception as exc:
+                # One broken job (e.g. Master SOP Sheet unreachable -> persisted FAILED) never aborts
+                # the sweep of its healthy siblings.
+                logger.warning(
+                    "Unattended Watchdog could not resume job %s for %s: %s",
+                    candidate.job_id,
+                    candidate.user_id,
+                    exc,
+                )
+                continue
             resumed_list.append(resumed)
         return resumed_list
 
@@ -914,16 +1642,24 @@ class AuditService:
             # not answer this session's "好了么").
             job = await self.jobs.latest_for_session(user_id, session_id)
             if job is None:
-                recent = await self.jobs.list_for_user(user_id, limit=1)
-                job = recent[0] if recent else None
+                # M5: background scheduled stores (`cloud_run_job`, incl. QUEUED ones) never answer a chat
+                # session's status question; fall back to them only when the user has nothing else.
+                recent = await self.jobs.list_for_user(
+                    user_id, limit=int(getattr(self.jobs, "MAX_JOBS_PER_USER", 2500))
+                )
+                interactive = [j for j in recent if (j.execution_backend or "") != "cloud_run_job"]
+                job = interactive[0] if interactive else (recent[0] if recent else None)
 
         if job is None:
             return None
 
-        # Auto-heal stale RUNNING jobs when a Tier-2 worker instance was killed/preempted mid-slice
+        # Auto-heal stale RUNNING jobs when a Tier-2 worker instance was killed/preempted mid-slice.
+        # Cloud Run Job executions are owned by their own container retries / the scheduled tick, never
+        # re-run inside this Service container.
         if (
             auto_resume_stale
             and job.state == JobState.RUNNING
+            and (job.execution_backend or "") != "cloud_run_job"
             and len(self._background_tasks) == 0
             and len(self._in_flight_jobs) == 0
             and (time.time() - job.heartbeat_at) > stale_timeout_sec
@@ -934,11 +1670,18 @@ class AuditService:
                 time.time() - job.heartbeat_at,
                 len(job.completed_segments),
             )
-            prompt_cfg = await self._load_prompt_config_for_job(job)
+            try:
+                prompt_cfg = await self._load_prompt_config_for_job(job)
+            except MasterSheetUnavailableError as exc:
+                logger.warning(
+                    "Auto-heal of stale job %s postponed: Master SOP source unavailable (%s)", job.job_id, exc
+                )
+                return job
             job = job.model_copy(
                 update={
                     "resume_count": job.resume_count + 1,
                     "error_message": None,
+                    "prompt_source": prompt_cfg.prompt_source,
                 }
             )
             job = await self.jobs.save(job)

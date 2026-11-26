@@ -326,7 +326,7 @@ class EvalRecordsTest(unittest.TestCase):
             ]
         }
         rec = mp.build_eval_monitoring_record(
-            project_id="study-project-496907",
+            project_id="example-project",
             round_id="r01",
             run_id="r01_b",
             model_version="gemini-3.8-flash",
@@ -526,7 +526,7 @@ class EvalRecordsTest(unittest.TestCase):
                 status_line="ok",
             )
             with (
-                patch.dict("os.environ", {"GCP_PROJECT": "study-project-496907", "STAGING_BUCKET": "bkt"}),
+                patch.dict("os.environ", {"GCP_PROJECT": "example-project", "STAGING_BUCKET": "bkt"}),
                 patch.object(rgr.PromptManager, "load_config_for_tab", _fake_load_cfg),
                 patch.object(rgr, "load_golden_source", return_value=("sheet", fake_golden_bundle)),
                 patch.object(rgr, "folder_specs_from_golden", return_value=[{"job_id": "job_01"}]),
@@ -580,7 +580,7 @@ class EvalRecordsTest(unittest.TestCase):
         with patch("google.genai.Client", _FakeClient):
             out, _ = sr._genai_judge_fallback(
                 [{"case_id": "R08", "reference": "ref", "response": "resp"}],
-                "study-project-496907",
+                "example-project",
                 "gemini-3.1-pro-preview",
                 max_attempts=4,
                 base_delay_sec=0.0,

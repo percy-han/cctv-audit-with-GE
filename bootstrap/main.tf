@@ -15,7 +15,7 @@
 # (trigger below) or running output manual_deploy_command.
 #
 # Project whose image repository and worker SA were created by ../main.tf before this root existed
-# (study-project-496907). Once, with owner credentials, before the first pipeline run:
+# (the first, pre-name_prefix environment). Once, with owner credentials, before the first pipeline run:
 #   1. here: adopt_existing = true in <project_id>.tfvars, then the three commands above. The repo
 #      and the worker SA are imported, not re-created; IAM grants that already exist are merged.
 #   2. in ..: terraform init -migrate-state -force-copy -backend-config=<project_id>.gcs.tfbackend
@@ -68,7 +68,7 @@ variable "display_label" {
 }
 
 # ---- Name overrides. Empty = derived from name_prefix. Only for adopting names that existed before
-# ---- name_prefix did (see study-project-496907.tfvars); new stacks leave them empty.
+# ---- name_prefix did (legacy environments only); new stacks leave them empty.
 
 variable "artifact_repository_id" {
   description = "Image repository ID; must equal artifact_repository_id in ../<env>.tfvars. Empty = <name_prefix>-images."
@@ -133,9 +133,9 @@ variable "trigger_env" {
 }
 
 variable "iac_dir" {
-  description = "Path of the directory holding ../main.tf, relative to the repository root"
+  description = "Path of the directory holding ../main.tf, relative to the repository root (\".\" = main.tf at the repository root, as in this delivery repository)"
   type        = string
-  default     = "03_implementation/03_iac_and_code"
+  default     = "."
 }
 
 variable "trigger_require_approval" {

@@ -40,6 +40,20 @@ def _env_non_negative_float(name: str, default: float) -> float:
     return value
 
 
+def _env_bounded_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    """Reads an int from env `name`; unset/blank or non-integer -> `default` (non-integer logs a WARNING);
+    out-of-range values are clamped into `[minimum, maximum]`."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        _LOGGER.warning("%s=%r is not an integer; falling back to default %d", name, raw, default)
+        return default
+    return max(minimum, min(maximum, val))
+
+
 def extract_spreadsheet_id(raw_value: str) -> str:
     """Extract a clean Google Spreadsheet ID from a full docs.google.com URL or a bare ID.
 
@@ -163,7 +177,22 @@ class AuditConfig(BaseModel):
         default_factory=lambda: os.environ.get("GOOGLE_CHAT_WEBHOOK_URL", "")
     )
     cloud_run_job_name: str = Field(
+        # Falls back to Cloud Run Jobs' built-in `CLOUD_RUN_JOB` so a Job container always knows its own Job.
         default_factory=lambda: os.environ.get("CLOUD_RUN_JOB_NAME", "").strip()
+        or os.environ.get("CLOUD_RUN_JOB", "").strip()
+    )
+    # M5 (design §5.2): deployment-wide cap of concurrently active scheduled stores across all Tab2 rules
+    # (main.tf var.scheduled_max_concurrent_stores_total -> MAX_CONCURRENT_SCHEDULED_STORES).
+    max_concurrent_scheduled_stores: int = Field(
+        default_factory=lambda: _env_bounded_int("MAX_CONCURRENT_SCHEDULED_STORES", 20, minimum=1, maximum=100),
+        ge=1,
+        le=100,
+    )
+    # Cloud Run Worker Job task retry budget (main.tf local.worker_job_max_retries -> CCTV_JOB_MAX_RETRIES).
+    worker_job_max_retries: int = Field(
+        default_factory=lambda: _env_bounded_int("CCTV_JOB_MAX_RETRIES", 1, minimum=0, maximum=3),
+        ge=0,
+        le=3,
     )
     local_work_dir: Path = Field(
         default_factory=lambda: Path(os.environ.get("LOCAL_WORK_DIR", "/tmp/chagee_audit"))

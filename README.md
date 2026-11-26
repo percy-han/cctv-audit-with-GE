@@ -6,6 +6,8 @@
 - **Zero-GWS / 纯 GCS 兜底模式（输入 `gs://...` 或 GCS 控制台链接，无需 Google Workspace）**：在同一个 GCS 目录内直接生成双工作表 Excel 报告 **`📊 AI_Audit_Report_and_Token_Ledger.xlsx`** 及 **`📁 Evidence_Clips/`**，SOP 直接从 Terraform 自动创建的版本控制存储桶（`gs://<PROJECT_ID>-<p>-workspace/sop/master_sheet.xlsx`）读取。两种模式可**同时并存、按单自动路由**，也可独立使用。
 
 > 📖 **完整部署步骤、业务团队操作手册与日常运维排障，请直接阅读 [`docs/DEPLOYMENT_GUIDE.md`](docs/DEPLOYMENT_GUIDE.md)。**
+>
+> 🔄 **已经在用 v1.x 的存量环境升级到 v2.0（统一门户首页、业务规则 v2、智能证据切片、跨国豁免、规模化并发）**：请直接按 [`docs/UPGRADE_GUIDE.md`](docs/UPGRADE_GUIDE.md)（存量环境平滑无损升级手册）从上到下执行，约 25–35 分钟，历史报告与登录配置全部保留。
 
 ---
 
@@ -13,7 +15,7 @@
 
 1. [系统架构与数据流](#1-系统架构与数据流)
 2. [跨系统账号体系与安全架构（GCP × GE × Workspace × IAP）](#2-跨系统账号体系与安全架构gcp--ge--workspace--iap)
-3. [SOP 与模型版本总控表（6 大页签设计）](#3-sop-与模型版本总控表6-大页签设计)
+3. [SOP 与模型版本总控表（7 大页签设计）](#3-sop-与模型版本总控表7-大页签设计)
 4. [仓库目录结构](#4-仓库目录结构)
 5. [部署与使用快速导航](#5-部署与使用快速导航)
 6. [开发者测试与评测 CLI 工具链](#6-开发者测试与评测-cli-工具链)
@@ -123,18 +125,19 @@ flowchart TD
 
 ---
 
-## 3. SOP 与模型版本总控表（6 大页签设计）
+## 3. SOP 与模型版本总控表（7 大页签设计）
 
-系统支持完全热插拔的 **双层提示词架构（Layer 1 代码防幻觉内核 + Layer 2 在线表格动态 SOP 规则库）**。在部署阶段 B 运行一行 `scripts/init_sop_sheet.py` 命令即可在客户的 `📁 cctv-audit/SOP/` 目录下自动创建并初始化含完整格式与下拉校验的 6 页签总控表 **`CHAGEE_SOP_and_Model_Control_Tower`**：
+系统支持完全热插拔的 **双层提示词架构（Layer 1 代码防幻觉内核 + Layer 2 在线表格动态 SOP 规则库）**。在部署阶段 B 运行一行 `scripts/init_sop_sheet.py` 命令即可在客户的 `📁 cctv-audit/SOP/` 目录下自动创建并初始化含完整格式与下拉校验的 7 页签总控表 **`CHAGEE_SOP_and_Model_Control_Tower`**：
 
 | 页签名称 | 用途说明 |
 | :--- | :--- |
 | **`Tab0_Version_Control`** | **全局版本与模型热切换开关（0.1 秒生效，免重部署）**：<br>• `Active_Prompt_Version`：当前生产生效的 SOP 规则页签名（默认 `Prompt_v1.0_Standard`）；<br>• `Active_Model_Version`：当前生产使用的 Gemini 模型版本（默认 `gemini-3.8-flash`）；<br>• `Fallback_Model_Version`：主模型探测不可用时的兜底模型版本。 |
-| **`Prompt_v1.0_Standard`** | **生产标准版 24 条 SOP 规则库**（`A1`–`A5` 洗手与手部卫生、`B0`–`B5` 制冰机周清与冰铲规范、`C1`–`C8` 吧台卫生/效期/毛巾/着装、`D1`–`D4` 营运服务与人效）。包含 `rule_id`、`name`、`category`、`severity`、`detection_type`、`requires_full_context`、`check_instruction`、`pass_criteria`、`fail_criteria` 共 9 列。 |
-| **`Prompt_v1.1_Standard`** | **预置的新版 SOP 演进草稿页签**（带标准 9 列表头与下拉框校验）。业务团队可在此编写新版全量规则，先在 `Tab3_Golden_Eval` 评测通过后，再将 `Tab0` 的 `Active_Prompt_Version` 切过来即可一键上线。 |
-| **`Tab2_Scheduled_Jobs`** | **每日无人值守定时巡检配置表**（`Rule_ID`、`Rule_Name`、`Root_Folder_URL`、`Trigger_Hour_SGT`、`Trigger_Minute_SGT`（新加坡当地时间，无需换算 UTC）、`Lookback_Days`、`Supervisor_Email`、`Enabled`、`Last_Run_Status`）。支持多层目录自动按末级门店文件夹并发拆单、单视频 `<720P` 自动跳过、文件级防重账本与批次合并通知。 |
+| **`Prompt_v1.0_Standard`** | **生产标准版 24 条 SOP 规则库**（`A1`–`A5` 洗手与手部卫生、`B0`–`B5` 制冰机周清与冰铲规范、`C1`–`C8` 吧台卫生/效期/毛巾/着装、`D1`–`D4` 营运服务与人效）。包含 `rule_id`、`name`、`category`、`severity`、`detection_type`、`requires_full_context`、`check_instruction`、`pass_criteria`、`fail_criteria`、`merge_window_sec`（可留空）共 10 列（旧的 9 列页签照样能读）。 |
+| **`Prompt_v1.1_Standard`** | **预置的新版 SOP 演进草稿页签**（带标准 10 列表头与下拉框校验）。业务团队可在此编写新版全量规则，先在 `Tab3_Golden_Eval` 评测通过后，再将 `Tab0` 的 `Active_Prompt_Version` 切过来即可一键上线。 |
+| **`Tab2_Scheduled_Jobs`** | **每日无人值守定时巡检配置表**（`Rule_ID`、`Rule_Name`、`Root_Folder_URL`、`Trigger_Hour_SGT`、`Trigger_Minute_SGT`（新加坡当地时间，无需换算 UTC）、`Lookback_Days`、`Supervisor_Email`、`Enabled`、`Last_Run_Status`、`Max_Concurrent_Stores`（每条规则同时跑几家店，留空 = 10））。支持多层目录自动按末级门店文件夹并发拆单、单视频 `<720P` 自动跳过、文件级防重账本与批次合并通知。 |
 | **`Tab3_Golden_Eval`** | **零代码黄金集回归评测工作台**。支持在不影响生产开关的情况下，任选某个 `Prompt_*` 页签与某个 Gemini 模型（如对比 `Prompt_V18` / `Prompt_V22` / `Prompt_v1.0_Standard` 或对比 `gemini-3.8-flash` / `gemini-4-argon`），将 `Trigger_Action` 设为 `START_EVAL` 即可在后台运行完整评测，并在 `Results_Folder_URL` 自动生成带 7 张原生图表的 **5-Tab 测评报告 Sheet**（含加权召回率 `Overall Recall`、宽松召回率 `Lenient Recall (Partial=1)`、`CONFIRMED-Only Recall`、同模型跨 SOP 爬坡图及同 SOP 跨模型对比图）。 |
 | **`Tab4_Spot_Check`** | **特定 SOP 专项抽检 / 新 SOP 提示词单点调优工作台**。只需将 1–N 条待测规则填入此页签，在 GE 对话框点击第 2 个气泡 `【Spot-Check Tab4_Spot_Check Only】` 发起稽核，系统即开启 **Scope Lock** 仅核查这几条规则，并按 `rule_id` 智能追加/更新到门店报告表中，绝不冲掉该店已有的其他全量 SOP 记录。 |
+| **`Tab5_Country_Overrides`** | **跨国差异化豁免**：按门店目录名关键词识别国家（默认带 `SG`、`MY` 两行 `PAUSED` 示例），可豁免口罩 / 手套、停用指定规则；豁免手套后徒手接触即食食材降为普通项。零容忍红线不会被豁免。 |
 
 ---
 
@@ -143,6 +146,7 @@ flowchart TD
 | 路径 | 说明 |
 | :--- | :--- |
 | [`docs/DEPLOYMENT_GUIDE.md`](docs/DEPLOYMENT_GUIDE.md) | **【核心文档】客户环境部署与运维完整手册**（含部署前准备清单、GE License 预检、阶段 A/B 部署步骤、业务使用手册、日常维护与故障排查） |
+| [`docs/UPGRADE_GUIDE.md`](docs/UPGRADE_GUIDE.md) | **【存量升级】v1.x -> v2.0 平滑无损升级手册**（Cloud Build 预览 / 部署、在线 SOP 总控表一键无损升级、上线验收与回滚） |
 | `bootstrap/` | 一次性初始化 Terraform（项目 Owner 执行）：创建 `<p>-deployer` 与 `<p>-worker` 服务账号、Artifact Registry 镜像仓库、开启基础 API 并初始化 Discovery Engine 服务代理权限 |
 | `main.tf` / `example.tfvars` | 主体基础设施 Terraform：Staging/Workspace 双存储桶、`<p>-worker` 服务与 `<p>-worker-job` 作业、`<p>-portal` IAP 复核工作台、Cloud Scheduler 看门狗与定时刻度、Agent Engine 与 GE 应用注册 |
 | `cloudbuild.yaml` + `deploy/` | 自动化部署流水线：构建容器镜像 $\rightarrow$ `terraform plan/apply` $\rightarrow$ GE 登录方式与 License 预检（`check-ge-prereqs`）$\rightarrow$ 部署 ReasoningEngine 并绑定 GE Agent |

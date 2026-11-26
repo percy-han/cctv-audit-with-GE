@@ -4,7 +4,7 @@
 Responsibilities:
 1. Loads immutable round snapshot `eval/rounds/<round_id>/` (`system_instruction.md`,
    `layer2_rules.json`, `sheet_rows.json`, `manifest.json`).
-2. Optionally archives `Prompt_v2.6_<round_id>` tab (`A1:I25`) to the Master SOP Sheet
+2. Optionally archives `Prompt_v2.6_<round_id>` tab (`A1:J25`) to the Master SOP Sheet
    (`MASTER_PROMPT_SHEET_ID`) via keyless DWD without touching
    `Tab0_版本总控与回滚开关`.
 3. Resolves and probes the active model via `PromptManager.load_active_config` /
@@ -51,6 +51,7 @@ for _alias, _name in (("GCP_PROJECT_ID", "GCP_PROJECT"), ("GCS_STAGING_BUCKET", 
 os.environ.setdefault("VIDEO_MEDIA_PROCESSING", "agentic")
 
 from cctv_audit.agentic_auditor import (  # noqa: E402
+    AGENTIC_TIMEOUT_RETRY_THINKING_BUDGET,
     AgenticAuditor,
     Finding,
     TokenLedgerRow,
@@ -249,7 +250,7 @@ def archive_sop_tab_to_master_sheet(
     tab_name: str,
     sheet_rows: list[list[str]],
 ) -> None:
-    """Creates or updates `tab_name` (`Prompt_v2.6_rNN!A1:I25`) in the Master SOP Sheet.
+    """Creates or updates `tab_name` (`Prompt_v2.6_rNN!A1:J25`) in the Master SOP Sheet.
 
     Strictly refuses to touch `Tab0_版本总控与回滚开关`.
     """
@@ -284,7 +285,7 @@ def archive_sop_tab_to_master_sheet(
 
     service.spreadsheets().values().clear(
         spreadsheetId=sheet_id,
-        range=f"'{tab_name}'!A1:I100",
+        range=f"'{tab_name}'!A1:J100",
         body={},
     ).execute(num_retries=3)
 
@@ -294,7 +295,7 @@ def archive_sop_tab_to_master_sheet(
         valueInputOption="RAW",
         body={"values": sheet_rows},
     ).execute(num_retries=3)
-    logger.info("Archived %d rows to '%s'!A1:I%d", len(sheet_rows), tab_name, len(sheet_rows))
+    logger.info("Archived %d rows to '%s'!A1:J%d", len(sheet_rows), tab_name, len(sheet_rows))
 
 
 async def resolve_or_ingest_video_slice(
@@ -421,14 +422,24 @@ def build_shared_ckpt_prefix(
     prompt_tab_name: str,
     model_version: str,
     golden_version: str,
+    system_instruction: str = "",
+    runtime_signature: str = "",
 ) -> str:
-    """Stable GCS checkpoint prefix shared across re-triggered runs of the same Tab3 row config."""
+    """Stable GCS checkpoint prefix shared across re-triggered runs of the same Tab3 row config.
+
+    ``system_instruction`` (the rendered SOP prompt text) and ``runtime_signature`` (media mode,
+    thinking config, retry budget) are part of the key, so editing a rule inside the same prompt tab
+    or changing the auditor runtime never reuses stale cached clip results. When both are empty the
+    key is the legacy 4-field one (same hash as before)."""
     import hashlib
 
     raw_key = (
         f"{eval_id.strip()}|{prompt_tab_name.strip()}|"
         f"{model_version.strip()}|{golden_version.strip()}"
     )
+    if system_instruction or runtime_signature:
+        sop_digest = hashlib.sha256(system_instruction.encode("utf-8")).hexdigest()
+        raw_key += f"|sop={sop_digest}|runtime={runtime_signature.strip()}"
     digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
     return f"eval/ckpt_shared/{digest}"
 
@@ -958,6 +969,11 @@ async def run_sheet_triggered_eval(
             getattr(golden, "version", "")
             or getattr(golden, "source", "")
             or golden_source_id
+        ),
+        system_instruction=str(getattr(prompt_cfg, "system_instruction", "") or ""),
+        runtime_signature=(
+            f"mode={effective_media_mode(str(prompt_cfg.active_model_version), cfg.video_media_processing)}"
+            f"|step1_thinking=dynamic|retry_budget={AGENTIC_TIMEOUT_RETRY_THINKING_BUDGET}"
         ),
     )
     ckpt = ClipCheckpointStore(

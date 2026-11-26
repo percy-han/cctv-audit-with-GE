@@ -99,6 +99,8 @@ from pydantic import BaseModel, Field
 
 from .audit_service import AuditService
 from .config import config
+from .jobs import JobState
+from .prompt_manager import MasterSheetConfigError, MasterSheetUnavailableError
 from .turn import TurnAction, classify_turn_with_llm
 from .video_ingestor import VideoIngestor, VideoMetadataItem, progress_unit_label
 
@@ -122,6 +124,7 @@ from .portal_auth import (
 )
 from .review_audit_log import ReviewAuditLogError
 from .portal import (
+    job_split_counts,
     apply_portal_reviews,
     build_portal_url,
     load_portal_home_payload,
@@ -429,7 +432,7 @@ async def _handle_conversation_turn(
             start_kwargs["job_id_from_context"] = True
         try:
             job = await audit_service.start_audit(**start_kwargs)
-        except ValueError as exc:
+        except (ValueError, MasterSheetUnavailableError) as exc:
             logger.info("start_audit rejected turn for %s: %s", user_id, exc)
             return f"⚠️ {exc}"
         resume_banner = (
@@ -480,6 +483,7 @@ async def _handle_conversation_turn(
                 f"• Background AI audit has not started yet. Reply '**Confirm and start**' to launch immediately (Job ID `{job.job_id}`)."
             )
         if job.state.value == "done":
+            split_viol, split_unv, _split_red = job_split_counts(job)
             portal_url = build_portal_url(job_id=job.job_id, user_id=job.user_id)
             portal_line = (
                 f"• 🖥️ **HTML Supervisor Workbench**: [Open Supervisor Workbench]({portal_url})\n"
@@ -496,7 +500,7 @@ async def _handle_conversation_turn(
             return (
                 f"✅ **Job `{job.job_id}` Completed!**\n"
                 f"• Completed: `{done_segs}/{total_segs}` {unit}\n"
-                f"• Violations Found: `{job.violations_found}`\n"
+                f"• Violations Found: `{split_viol}` | Pending Manual Check: `{split_unv}`\n"
                 f"• Total Tokens Used: `{job.total_tokens_used:,}`\n"
                 f"{report_lines}"
             )
@@ -982,7 +986,36 @@ async def internal_execute_job(
     job = await audit_service.jobs.get(req.user_id, req.job_id)
     if job is None:
         return {"dispatched": False, "error": f"job {req.job_id} not found for {req.user_id}"}
-    prompt_cfg = await audit_service._load_prompt_config_for_job(job)
+    try:
+        prompt_cfg = await audit_service._load_prompt_config_for_job(job)
+    except MasterSheetUnavailableError as exc:
+        # The job is already persisted RUNNING: record a terminal FAILED (config errors need an
+        # operator, transient ones stay eligible for the watchdog) BEFORE answering, so the Tier-1
+        # dispatcher never falls back to re-running it in-process.
+        is_cfg_err = isinstance(exc, MasterSheetConfigError) or bool(getattr(exc, "is_config_error", False))
+        failed = job.model_copy(
+            update={
+                "state": JobState.FAILED,
+                "completed_at": time.time(),
+                "error_message": str(exc)[:500],
+                "needs_operator_fix": is_cfg_err,
+            }
+        )
+        try:
+            await audit_service.jobs.save(failed)
+        except Exception as save_exc:
+            logger.error("Could not persist FAILED state for job %s: %s", job.job_id, save_exc)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "dispatched": False,
+                "completed": False,
+                "job_id": job.job_id,
+                "user_id": job.user_id,
+                "error": str(exc),
+                "needs_operator_fix": is_cfg_err,
+            },
+        )
     if req.hold_connection:
         await audit_service._run_detached_audit(job, prompt_cfg)
         return {"dispatched": True, "completed": True, "job_id": job.job_id, "user_id": job.user_id}

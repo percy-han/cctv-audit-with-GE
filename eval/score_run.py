@@ -500,7 +500,15 @@ def near_misses(part: dict[str, Any], files: list[str], findings: list[Finding],
 
 
 def _is_transient_judge_error(exc: BaseException) -> bool:
-    """Returns True for rate-limit (429) or transient gateway/unavailable (500/502/503/504) errors."""
+    """Returns True for retryable judge errors.
+
+    Covers rate-limit (429) and transient gateway/unavailable (500/502/503/504)
+    errors, plus empty/truncated/malformed judge JSON output
+    (``json.JSONDecodeError``), which Gemini occasionally returns even with
+    ``response_mime_type="application/json"`` and which succeeds on retry.
+    """
+    if isinstance(exc, json.JSONDecodeError):
+        return True
     msg = f"{type(exc).__name__}: {exc}".upper()
     return any(
         tok in msg
@@ -787,12 +795,17 @@ def score(items: list[dict[str, Any]], findings: list[Finding],
             "score": row_score,
             "lenient_score": lenient_row_score,
             "confirmed_only_score": confirmed_row_score,
+            "retired_by": str(it.get("retired_by") or ""),
             "parts": parts,
             "matched": [dataclasses.asdict(m) for m in matched],
         })
 
-    def recall(split: str | None) -> dict[str, Any]:
-        rows = [r for r in results if split is None or r["split"] == split]
+    # Retired items (manifest/golden ``retired_by``, e.g. a customer rule change took them out of the
+    # active SOP scope) leave every recall denominator below; all clips and findings stay in alert density.
+    active = [r for r in results if not r["retired_by"]]
+    retired = [r for r in results if r["retired_by"]]
+
+    def _recall_over(rows: list[dict[str, Any]]) -> dict[str, Any]:
         pts = sum(r["score"] for r in rows)
         lenient_pts = sum(r.get("lenient_score", r["score"]) for r in rows)
         return {
@@ -803,14 +816,31 @@ def score(items: list[dict[str, Any]], findings: list[Finding],
             "lenient_recall": lenient_pts / len(rows) if rows else 0.0,
         }
 
+    def recall(split: str | None, pool: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        src = active if pool is None else pool
+        return _recall_over([r for r in src if split is None or r["split"] == split])
+
+    lenient_total_pts = sum(r["lenient_score"] for r in active)
+    confirmed_only_total_pts = sum(r["confirmed_only_score"] for r in active)
+    retired_item_ids = {r["item_id"] for r in retired}
+    for r in retired:
+        for p in r["parts"]:
+            for m in p["matched_ids"]:
+                all_matched_fids.discard(m)
+    for r in active:
+        for p in r["parts"]:
+            for m in p["matched_ids"]:
+                if m in by_id:
+                    all_matched_fids.add(m)
+
     per_clip: dict[str, int] = {}
     for f in findings:
         per_clip[f.filename] = per_clip.get(f.filename, 0) + 1
 
-    # Drill-down 1: Recall by SOP category -- every category present in the golden set
+    # Drill-down 1: Recall by SOP category -- every category present in the active golden items
     sop_category_recall: dict[str, dict[str, Any]] = {}
-    for cat in sorted({r["sop_category"] for r in results}):
-        cat_rows = [r for r in results if r["sop_category"] == cat]
+    for cat in sorted({r["sop_category"] for r in active}):
+        cat_rows = [r for r in active if r["sop_category"] == cat]
         if cat_rows:
             pts = sum(r["score"] for r in cat_rows)
             lenient_pts = sum(r.get("lenient_score", r["score"]) for r in cat_rows)
@@ -825,12 +855,12 @@ def score(items: list[dict[str, Any]], findings: list[Finding],
     # Drill-down 2: Recall by Outlet & Camera Focus
     outlet_focus_recall: dict[str, dict[str, Any]] = {}
     seen_of_keys: list[str] = []
-    for r in results:
+    for r in active:
         of_key = f"{r['outlet_name']} | {r['focus']}"
         if of_key not in seen_of_keys:
             seen_of_keys.append(of_key)
     for of_key in seen_of_keys:
-        of_rows = [r for r in results if f"{r['outlet_name']} | {r['focus']}" == of_key]
+        of_rows = [r for r in active if f"{r['outlet_name']} | {r['focus']}" == of_key]
         pts = sum(r["score"] for r in of_rows)
         lenient_pts = sum(r.get("lenient_score", r["score"]) for r in of_rows)
         outlet_focus_recall[of_key] = {
@@ -843,7 +873,8 @@ def score(items: list[dict[str, Any]], findings: list[Finding],
             "lenient_recall": lenient_pts / len(of_rows) if of_rows else 0.0,
         }
 
-    # Drill-down 3: Per-video recall & alert count
+    # Drill-down 3: Per-video recall & alert count (recall over active items; every clip of the run,
+    # including clips that only carry retired items, keeps its alert count)
     video_breakdown: dict[str, dict[str, Any]] = {}
     all_video_names: list[str] = []
     for r in results:
@@ -854,7 +885,7 @@ def score(items: list[dict[str, Any]], findings: list[Finding],
         if vf not in all_video_names:
             all_video_names.append(vf)
     for vf in all_video_names:
-        v_rows = [r for r in results if vf in r["video_filenames"]]
+        v_rows = [r for r in active if vf in r["video_filenames"]]
         pts = sum(r["score"] for r in v_rows)
         lenient_pts = sum(r.get("lenient_score", r["score"]) for r in v_rows)
         video_breakdown[vf] = {
@@ -866,9 +897,11 @@ def score(items: list[dict[str, Any]], findings: list[Finding],
             "findings_count": per_clip.get(vf, 0),
         }
 
-    # Point-action timestamp drift metrics (computed strictly on POINT parts only; WINDOW exempt)
-    point_parts = [p for p in part_rows if p.get("temporal_mode") == "POINT"]
-    window_parts = [p for p in part_rows if p.get("temporal_mode") != "POINT"]
+    # Point-action timestamp drift metrics (computed strictly on POINT parts only; WINDOW exempt).
+    # Only ACTIVE (non-retired) items count, matching recall / hit_rate / sop_category_recall.
+    active_part_rows = [p for r in active for p in r["parts"]]
+    point_parts = [p for p in active_part_rows if p.get("temporal_mode") == "POINT"]
+    window_parts = [p for p in active_part_rows if p.get("temporal_mode") != "POINT"]
     point_drifts = [
         int(p["timestamp_drift_sec"])
         for p in point_parts
@@ -877,12 +910,12 @@ def score(items: list[dict[str, Any]], findings: list[Finding],
     mean_point_drift = (sum(point_drifts) / len(point_drifts)) if point_drifts else None
     max_point_drift = max(point_drifts) if point_drifts else None
 
-    total_rows = len(results)
+    total_rows = len(active)
     total_findings_count = len(findings)
     matched_findings_count = len(all_matched_fids)
     hit_rate = (matched_findings_count / total_findings_count) if total_findings_count else 0.0
 
-    return {
+    rep: dict[str, Any] = {
         "recall": {"all": recall(None), "dev": recall("dev"), "holdout": recall("holdout")},
         "alert_density": {
             "findings": len(findings), "clips": len(per_clip),
@@ -906,13 +939,59 @@ def score(items: list[dict[str, Any]], findings: list[Finding],
             "point_parts_total": len(point_parts),
             "point_parts_matched": len(point_drifts),
             "window_parts_total": len(window_parts),
-            "dwell_parts_total": sum(1 for p in part_rows if p.get("dwell_sec")),
+            "dwell_parts_total": sum(1 for p in active_part_rows if p.get("dwell_sec")),
             "mean_point_timestamp_drift_sec": mean_point_drift,
             "max_point_timestamp_drift_sec": max_point_drift,
         },
         "items": results,
         "judge_cases": len(cases),
     }
+    if retired:
+        rep["retired_items"] = [
+            {"item_id": r["item_id"], "sheet_row": r.get("sheet_row"), "retired_by": r["retired_by"],
+             "split": r["split"], "finding_verbatim": r["finding_verbatim"], "score": r["score"]}
+            for r in retired
+        ]
+        rep["retired_fp_warnings"] = _retired_fp_warnings(
+            [it for it in items if str(it["item_id"]) in retired_item_ids], findings
+        )
+        rep["v1_raw_recall"] = {
+            "all": recall(None, results), "dev": recall("dev", results), "holdout": recall("holdout", results),
+        }
+    return rep
+
+
+# Alerts on a retired item's clip/window from these rules are reported as false-positive warnings: the
+# rule change that retired the item (e.g. REQ-016 handwashing triggers) makes such an alert a false alarm.
+RETIRED_FP_WARNING_RULE_KEYS = frozenset({"A2"})
+
+
+def _finding_rule_key(rule_id: str) -> str:
+    parts = re.split(r"[\s_]+", (rule_id or "").strip())
+    return parts[0].upper() if parts and parts[0] else ""
+
+
+def _retired_fp_warnings(retired_items: list[dict[str, Any]], findings: list[Finding]) -> list[dict[str, Any]]:
+    """Findings of ``RETIRED_FP_WARNING_RULE_KEYS`` that land on a retired item's clip inside its part window."""
+    warnings: list[dict[str, Any]] = []
+    for it in retired_items:
+        for p in it["parts"]:
+            mode = classify_temporal_mode(it, p)
+            pw = part_time_window(it, p, mode)
+            cands = prefilter(
+                p, it["video_filenames"], findings, window_sec=part_window_sec(mode),
+                window_before_sec=pw.before, window_after_sec=pw.after,
+            )
+            for f in cands:
+                if _finding_rule_key(f.rule_id) not in RETIRED_FP_WARNING_RULE_KEYS:
+                    continue
+                warnings.append({
+                    "item_id": it["item_id"], "part_id": p["part_id"],
+                    "retired_by": str(it.get("retired_by") or ""),
+                    "finding_id": f.finding_id, "filename": f.filename, "osd": f.osd,
+                    "rule_id": f.rule_id, "evidence": f.evidence[:160],
+                })
+    return warnings
 
 
 def load_json(path: str) -> dict[str, Any]:
@@ -951,10 +1030,25 @@ def render_markdown(run_label: str, rep: dict[str, Any]) -> str:
         f"- Alert Density: {ad['findings']} findings / {ad['clips']} clips = mean {ad['mean_per_clip']:.1f} findings/clip, max {ad['max_per_clip']} findings/clip (Hit Rate = {qm.get('hit_rate', 0.0):.1%})",
         f"- Instant-Action Timestamp Drift (POINT ±{qm.get('point_window_sec', POINT_WINDOW_SEC)}s): {drift_str}",
         f"- Judge Calls: {rep['judge_cases']} parts; judge = {rep.get('judge_model', '?')}",
+    ]
+    retired_items = rep.get("retired_items") or []
+    if retired_items:
+        raw = (rep.get("v1_raw_recall") or {}).get("all") or {}
+        raw_rows = int(r["all"]["rows"]) + len(retired_items)
+        retired_desc = ", ".join(f"{x['item_id']} ({x['retired_by']})" for x in retired_items)
+        fp_warn = rep.get("retired_fp_warnings") or []
+        lines.extend([
+            f"- v1_raw (pre-retirement, all {raw_rows} rows): {float(raw.get('points', 0.0)):.1f} / {raw_rows} = "
+            f"{float(raw.get('recall', 0.0)):.1%}; retired from the active denominator: {retired_desc}",
+            f"- Retired-Item False-Positive Warnings: {len(fp_warn)}"
+            + (" (" + "; ".join(f"{w['finding_id']} {w['rule_id']} on {w['item_id']}" for w in fp_warn) + ")"
+               if fp_warn else ""),
+        ])
+    lines.extend([
         "",
         "| Row | Group | Temporal Window | Customer Label | Verdict | Judge Explanation | Matched AI Findings | Out-of-Window Near Misses (Calibration Only) |",
         "|---|---|---|---|---|---|---|---|",
-    ]
+    ])
     for it in rep["items"]:
         grp = f"{it['focus'].split()[0]} · {it['outlet_name']}"
         modes = "/".join(
@@ -968,8 +1062,11 @@ def render_markdown(run_label: str, rep: dict[str, Any]) -> str:
         ) or "—"
         near = "<br>".join(n for p in it["parts"] for n in p.get("near_misses", [])) or "—"
         label = it["finding_verbatim"].replace("|", "/")
+        verdict = mark.get(it["score"], it["score"])
+        if it.get("retired_by"):
+            verdict = f"⏭️ Retired ({it['retired_by']}; raw: {verdict})"
         lines.append(
-            f"| {it.get('sheet_row') or it['item_id']} | {grp} | {modes} | {label} | {mark.get(it['score'], it['score'])} | "
+            f"| {it.get('sheet_row') or it['item_id']} | {grp} | {modes} | {label} | {verdict} | "
             f"{reasons.replace('|', '/')} | {hits.replace('|', '/')} | {near.replace('|', '/')} |"
         )
     return "\n".join(lines) + "\n"

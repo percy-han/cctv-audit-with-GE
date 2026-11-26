@@ -48,7 +48,7 @@ DRIVE_ACCESS_DENIED_MESSAGE = (
     "You don't have Google Drive access to this store's report. "
     "Ask the store folder owner to share it with you."
 )
-DRIVE_CHECK_CONCURRENCY = 8
+DRIVE_CHECK_CONCURRENCY = 24
 
 # (token, audience or None) -> verified claims. `None` audience = verify signature/expiry only.
 IapVerifier = Callable[[str, Optional[str]], Dict[str, Any]]
@@ -315,15 +315,33 @@ async def filter_visible_stores(
     checker: Optional[DriveAccessChecker] = None,
     concurrency: int = DRIVE_CHECK_CONCURRENCY,
 ) -> Dict[str, Tuple[bool, str]]:
-    """Checks `(store_key, report_sheet_url, folder_id)` tuples with bounded concurrency."""
+    """Checks `(store_key, report_sheet_url, folder_id)` tuples with bounded concurrency.
+
+    M5 (F-17): stores resolving to the same Drive target (same report Sheet / folder) are checked once and
+    share the verdict, so a 60-store batch costs at most one Drive call per distinct target."""
     sem = asyncio.Semaphore(max(1, int(concurrency)))
+    by_target: Dict[Tuple[str, str, str], List[str]] = {}
+    for key, sheet, folder in stores:
+        target = drive_target_for_store(sheet or "", folder or "")
+        dedup_key = ("t", target, "") if target else ("raw", sheet or "", folder or "")
+        by_target.setdefault(dedup_key, []).append(key)
+    representative: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
+    for key, sheet, folder in stores:
+        target = drive_target_for_store(sheet or "", folder or "")
+        dedup_key = ("t", target, "") if target else ("raw", sheet or "", folder or "")
+        representative.setdefault(dedup_key, (sheet or "", folder or ""))
 
-    async def _one(key: str, sheet: str, folder: str) -> Tuple[str, Tuple[bool, str]]:
+    async def _one(dkey: Tuple[str, str, str]) -> Tuple[Tuple[str, str, str], Tuple[bool, str]]:
+        sheet, folder = representative[dkey]
         async with sem:
-            return key, await store_visible_to_viewer(viewer_email, sheet, folder, checker=checker)
+            return dkey, await store_visible_to_viewer(viewer_email, sheet, folder, checker=checker)
 
-    results = await asyncio.gather(*(_one(k, s, f) for k, s, f in stores))
-    return dict(results)
+    verdicts = dict(await asyncio.gather(*(_one(d) for d in by_target)))
+    out: Dict[str, Tuple[bool, str]] = {}
+    for dkey, keys in by_target.items():
+        for k in keys:
+            out[k] = verdicts[dkey]
+    return out
 
 
 def denied_message(viewer_email: str, reason: str = "") -> str:

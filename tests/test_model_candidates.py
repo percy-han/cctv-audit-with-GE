@@ -51,6 +51,7 @@ TAB0 = GoogleSheetsConfigClient.TAB0_TITLE
 TAB2 = pm.TAB2_SCHEDULED_TITLE
 TAB3 = pm.TAB3_EVAL_TITLE
 TAB4 = pm.TAB4_SPOT_CHECK_TITLE
+TAB5 = pm.TAB5_COUNTRY_OVERRIDES_TITLE
 PROMPT_TAB = "Prompt_v2.5_V10全量17条标准版"
 
 TAB0_HEADER = ["配置项 (Config_Key)", "当前生效值 (Active_Value)", "说明", "候选列表 (Candidates)"]
@@ -74,6 +75,7 @@ def _tab0_rows(*, candidates: str = "gemini-3.8-flash | gemini-2.5-flash", disco
 def _reset_process_registries(monkeypatch: pytest.MonkeyPatch):
     """Both fixes keep per-process memory; every test starts from an empty one."""
     monkeypatch.setattr(agentic_auditor, "_AGENTIC_UNSUPPORTED_MODELS", set())
+    monkeypatch.setattr(agentic_auditor, "_THINKING_BUDGET_UNSUPPORTED_MODELS", set())
     monkeypatch.setattr(pm, "_VALID_SHEET_CACHE", {})
     monkeypatch.setattr(pm, "_SHEET_RANGE_CACHE", {})
     monkeypatch.setattr(agentic_auditor.config, "video_media_processing", "agentic")
@@ -194,6 +196,7 @@ class _FakeSheetsService:
                 {"properties": {"title": TAB2, "sheetId": 20}},
                 {"properties": {"title": TAB3, "sheetId": 30}},
                 {"properties": {"title": TAB4, "sheetId": 40}},
+                {"properties": {"title": TAB5, "sheetId": 50}},
             ]
         }
 
@@ -219,6 +222,8 @@ class _FakeSheetsService:
             return _FakeRequest({"values": [list(EVAL_WORKBENCH_HEADERS)]})
         if tab == TAB4:
             return _FakeRequest({"values": [list(SHEET_RULE_HEADER)]})
+        if tab == TAB5:
+            return _FakeRequest({"values": [list(pm.COUNTRY_OVERRIDE_HEADERS)]})
         return _FakeRequest({"values": []})
 
     def batchUpdate(self, *, spreadsheetId: str, body: Dict[str, Any]) -> _FakeRequest:
@@ -525,8 +530,8 @@ def test_agentic_504_deadline_retries_perturbed_then_falls_back_to_static_for_th
     parsed0, _ = asyncio.run(_analyze(0))
     assert parsed0.findings == []
     assert [(c.agentic, c.temperature, c.thinking_budget, c.max_attempts) for c in calls] == [
-        (True, 0.0, None, 2),
-        (True, 0.2, 8192, 1),
+        (True, 0.0, None, 3),
+        (True, 0.2, 12288, 2),
         (False, 0.0, None, 2),
     ]
     # Model is NOT marked unsupported globally; segment 1 still uses agentic mode!
@@ -534,3 +539,352 @@ def test_agentic_504_deadline_retries_perturbed_then_falls_back_to_static_for_th
     asyncio.run(_analyze(1))
     assert calls[3].agentic is True
     assert calls[3].temperature == 0.0
+
+
+# ---------------------------------------------------------------------------------------------
+# Agentic timeout & thinking-budget ladder (native dynamic -> 12288 -> static). These drive the REAL
+# `gcp.generate_content_with_retry` (tenacity predicate included) against a fake genai client.
+# ---------------------------------------------------------------------------------------------
+
+
+def _server_error(code: int, status: str, message: str) -> genai_errors.APIError:
+    cls = genai_errors.ServerError if code >= 500 else genai_errors.ClientError
+    return cls(code, {"error": {"code": code, "message": message, "status": status}})
+
+
+def _504() -> genai_errors.APIError:
+    return _server_error(504, "DEADLINE_EXCEEDED", "Deadline exceeded while waiting for model response")
+
+
+class _ScriptedClient:
+    """Fake genai client: each `generate_content` pops the next scripted outcome (exception or response)."""
+
+    def __init__(self, outcomes: List[Any]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: List[SimpleNamespace] = []
+        outer = self
+
+        class _Models:
+            async def generate_content(self, *, model: str, contents: list, config: Any) -> Any:
+                outer.calls.append(
+                    SimpleNamespace(
+                        agentic=_is_agentic(contents[0]),
+                        temperature=config.temperature,
+                        thinking_budget=getattr(config.thinking_config, "thinking_budget", None),
+                    )
+                )
+                outcome = outer.outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+        self.aio = SimpleNamespace(models=_Models())
+
+
+@pytest.fixture
+def scripted_client(monkeypatch: pytest.MonkeyPatch):
+    import tenacity
+
+    holder: Dict[str, _ScriptedClient] = {}
+
+    async def _get_client() -> _ScriptedClient:
+        return holder["client"]
+
+    monkeypatch.setattr(gcp, "get_genai_client", _get_client)
+    # No real backoff sleeps in unit tests.
+    monkeypatch.setattr(gcp.tenacity, "wait_random_exponential", lambda **_kw: tenacity.wait_none())
+
+    def _make(outcomes: List[Any]) -> _ScriptedClient:
+        holder["client"] = _ScriptedClient(outcomes)
+        return holder["client"]
+
+    return _make
+
+
+def _run_segment(model: str = "gemini-3.8-flash"):
+    auditor = AgenticAuditor(gemini_concurrency=5)
+    return asyncio.run(
+        auditor.analyze_segment(
+            audit_id="ladder",
+            folder_id="folder",
+            segment=_segment(0),
+            prompt_cfg=PromptModelConfig(active_model_version=model, system_instruction="SYS"),
+        )
+    )
+
+
+def test_ladder_constants() -> None:
+    # Round 92: Step 1 runs native dynamic thinking (no fixed primary budget constant).
+    assert not hasattr(agentic_auditor, "AGENTIC_PRIMARY_THINKING_BUDGET")
+    assert agentic_auditor.AGENTIC_TIMEOUT_RETRY_THINKING_BUDGET == 12288
+
+
+def test_ladder_primary_agentic_call_uses_native_dynamic_thinking(scripted_client) -> None:
+    client = scripted_client([_ok_response()])
+    parsed, _ = _run_segment()
+    assert parsed.findings == []
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls] == [(True, 0.0, None)]
+
+
+def test_ladder_static_mode_keeps_config_without_thinking(scripted_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentic_auditor.config, "video_media_processing", "static")
+    client = scripted_client([_ok_response()])
+    _run_segment()
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls] == [(False, 0.0, None)]
+
+
+def test_ladder_504_is_not_blind_retried_and_degrades_immediately(scripted_client) -> None:
+    client = scripted_client([_504(), _ok_response()])
+    parsed, _ = _run_segment()
+    assert parsed.findings == []
+    # Exactly one primary call (no duplicate 600s 504 retry), then the degraded call.
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls] == [
+        (True, 0.0, None),
+        (True, 0.2, 12288),
+    ]
+    assert agentic_auditor._AGENTIC_UNSUPPORTED_MODELS == set()
+
+
+@pytest.mark.parametrize(
+    "transient",
+    [
+        lambda: _server_error(429, "RESOURCE_EXHAUSTED", "Resource exhausted"),
+        lambda: _server_error(503, "UNAVAILABLE", "The service is currently unavailable"),
+    ],
+    ids=["429", "503"],
+)
+def test_ladder_fast_transient_retries_primary_without_downgrade(scripted_client, transient) -> None:
+    client = scripted_client([transient(), _ok_response()])
+    parsed, _ = _run_segment()
+    assert parsed.findings == []
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls] == [
+        (True, 0.0, None),
+        (True, 0.0, None),
+    ]
+
+
+def test_ladder_double_504_falls_back_to_static_in_three_calls(scripted_client) -> None:
+    client = scripted_client([_504(), _504(), _ok_response()])
+    parsed, _ = _run_segment()
+    assert parsed.findings == []
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls] == [
+        (True, 0.0, None),
+        (True, 0.2, 12288),
+        (False, 0.0, None),
+    ]
+    assert agentic_auditor._AGENTIC_UNSUPPORTED_MODELS == set()
+
+
+def test_ladder_timeout_error_on_primary_also_degrades_immediately(scripted_client) -> None:
+    client = scripted_client([TimeoutError(), _ok_response()])
+    _run_segment()
+    assert [(c.temperature, c.thinking_budget) for c in client.calls] == [(0.0, None), (0.2, 12288)]
+
+
+def test_ladder_degraded_call_retries_transient_once_then_succeeds(scripted_client) -> None:
+    client = scripted_client(
+        [_504(), _server_error(503, "UNAVAILABLE", "unavailable"), _ok_response()]
+    )
+    _run_segment()
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls] == [
+        (True, 0.0, None),
+        (True, 0.2, 12288),
+        (True, 0.2, 12288),
+    ]
+
+
+def test_generate_content_with_retry_retry_on_deadline_switch(scripted_client) -> None:
+    cfg = types.GenerateContentConfig(temperature=0.0)
+
+    async def _call(**kw: Any) -> Any:
+        return await gcp.generate_content_with_retry(model="m", contents=[types.Part(text="x")], gen_config=cfg, **kw)
+
+    # Default (backward compatible): 504 is retried up to max_attempts.
+    client = scripted_client([_504(), _504(), _ok_response()])
+    asyncio.run(_call(max_attempts=3))
+    assert len(client.calls) == 3
+
+    # retry_on_deadline=False: 504 / DEADLINE_EXCEEDED / Gateway Timeout / TimeoutError raise after 1 attempt.
+    for exc in (
+        _504(),
+        RuntimeError("DEADLINE_EXCEEDED"),
+        RuntimeError("Gateway Timeout"),
+        RuntimeError("google.api_core.exceptions.DeadlineExceeded"),
+        TimeoutError(),
+        asyncio.TimeoutError(),
+    ):
+        client = scripted_client([exc, _ok_response()])
+        with pytest.raises(type(exc)):
+            asyncio.run(_call(max_attempts=3, retry_on_deadline=False))
+        assert len(client.calls) == 1, exc
+
+    # ...while 429/500/502/503 still retry.
+    for code, status in ((429, "RESOURCE_EXHAUSTED"), (500, "INTERNAL"), (502, "BAD_GATEWAY"), (503, "UNAVAILABLE")):
+        client = scripted_client([_server_error(code, status, "x"), _ok_response()])
+        asyncio.run(_call(max_attempts=3, retry_on_deadline=False))
+        assert len(client.calls) == 2, code
+
+    assert gcp._is_transient_non_deadline_error(_504()) is False
+    assert gcp._is_transient_non_deadline_error(RuntimeError("429 RESOURCE_EXHAUSTED")) is True
+    assert gcp._is_transient_non_deadline_error(RuntimeError(f"{AGENTIC_NOT_ENABLED_MARKER} 503")) is False
+
+
+# ---------------------------------------------------------------------------------------------
+# Round 91 referee fixes (#60): structured status codes, httpx timeouts, thinking_budget fallback.
+# ---------------------------------------------------------------------------------------------
+
+
+def _err_with_details(code: int, status: str, details: Any) -> genai_errors.APIError:
+    cls = genai_errors.ServerError if code >= 500 else genai_errors.ClientError
+    return cls(code, {"error": {"code": code, "message": "m", "status": status, "details": details}})
+
+
+_NOISY_504_DETAILS = [
+    {"requestId": "abc504def", "quotaLimitValue": "504000", "ts": "2026-11-26T08:00:00.504Z"},
+    {"fileUri": "gs://bucket/jobs/media/504a1b/seg_0.mp4", "trace": "x 504 y"},
+]
+
+
+@pytest.mark.parametrize(
+    "code,status",
+    [(429, "RESOURCE_EXHAUSTED"), (500, "INTERNAL"), (502, "BAD_GATEWAY"), (503, "UNAVAILABLE")],
+)
+def test_structured_transient_error_with_504_in_details_is_not_deadline(code: int, status: str) -> None:
+    exc = _err_with_details(code, status, _NOISY_504_DETAILS)
+    assert "504" in str(exc)
+    assert gcp.is_deadline_error(exc) is False
+    assert agentic_auditor.is_deadline_exceeded_error(exc) is False
+    assert gcp._is_transient_error(exc) is True
+    assert gcp._is_transient_non_deadline_error(exc) is True
+
+
+@pytest.mark.parametrize("code,status", [(400, "INVALID_ARGUMENT"), (403, "PERMISSION_DENIED"), (404, "NOT_FOUND")])
+def test_structured_4xx_echoing_500_503_504_is_neither_deadline_nor_transient(code: int, status: str) -> None:
+    exc = _err_with_details(code, status, _NOISY_504_DETAILS + [{"note": "500 503 429 UNAVAILABLE"}])
+    assert gcp.is_deadline_error(exc) is False
+    assert gcp._is_transient_error(exc) is False
+
+
+def test_structured_deadline_classification() -> None:
+    assert gcp.is_deadline_error(_504()) is True
+    assert gcp._is_transient_error(_504()) is True  # retry_on_deadline=True keeps the old behaviour
+    # status DEADLINE_EXCEEDED with an odd code still counts.
+    assert gcp.is_deadline_error(_err_with_details(499, "DEADLINE_EXCEEDED", [])) is True
+    # bool `code` is not treated as structured.
+    odd = RuntimeError("plain 504 Gateway Timeout")
+    odd.code = True  # type: ignore[attr-defined]
+    assert gcp.is_deadline_error(odd) is True
+
+
+def test_unstructured_text_fallback_is_word_bounded() -> None:
+    assert gcp.is_deadline_error(RuntimeError("HTTP 504")) is True
+    assert gcp.is_deadline_error(RuntimeError("request abc504def failed")) is False
+    assert gcp.is_deadline_error(RuntimeError("quota 504000 at .504Z")) is False
+    assert gcp.is_deadline_error(RuntimeError("DEADLINE_EXCEEDED")) is True
+    assert gcp.is_deadline_error(RuntimeError("Gateway Timeout")) is True
+    assert gcp._is_transient_error(RuntimeError("got 503 from upstream")) is True
+    assert gcp._is_transient_error(RuntimeError("id 5031 / x429y / 500ms")) is False
+    assert gcp._is_transient_error(RuntimeError("RESOURCE_EXHAUSTED")) is True
+
+
+def test_httpx_timeout_is_deadline_but_not_transient() -> None:
+    import httpx
+
+    for exc in (httpx.ReadTimeout("The read operation timed out"), httpx.ConnectTimeout("t"), httpx.PoolTimeout("t")):
+        assert gcp.is_deadline_error(exc) is True
+        assert agentic_auditor.is_deadline_exceeded_error(exc) is True
+        # Backward compatibility: client-side timeouts were never retried by the default predicate.
+        assert gcp._is_transient_error(exc) is False
+
+
+def test_ladder_httpx_read_timeout_on_primary_degrades_immediately(scripted_client) -> None:
+    import httpx
+
+    client = scripted_client([httpx.ReadTimeout("The read operation timed out"), _ok_response()])
+    _run_segment()
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls] == [
+        (True, 0.0, None),
+        (True, 0.2, 12288),
+    ]
+
+
+def test_ladder_429_with_504_in_details_retries_primary_without_downgrade(scripted_client) -> None:
+    client = scripted_client([_err_with_details(429, "RESOURCE_EXHAUSTED", _NOISY_504_DETAILS), _ok_response()])
+    _run_segment()
+    assert [(c.temperature, c.thinking_budget) for c in client.calls] == [(0.0, None), (0.0, None)]
+
+
+def test_ladder_400_echoing_504_uri_raises_after_one_call(scripted_client) -> None:
+    exc = _err_with_details(400, "INVALID_ARGUMENT", _NOISY_504_DETAILS)
+    client = scripted_client([exc, _ok_response()])
+    with pytest.raises(genai_errors.ClientError):
+        _run_segment()
+    assert len(client.calls) == 1
+
+
+def _thinking_400(msg: str = "Thinking budget is not supported for this model.") -> genai_errors.ClientError:
+    return genai_errors.ClientError(400, {"error": {"code": 400, "message": msg, "status": "INVALID_ARGUMENT"}})
+
+
+def test_is_thinking_budget_unsupported_error() -> None:
+    from cctv_audit.agentic_auditor import is_thinking_budget_unsupported_error as f
+
+    assert f(_thinking_400()) is True
+    assert f(_thinking_400("Invalid value at 'generation_config.thinking_config.thinking_budget'")) is True
+    assert f(_thinking_400("Unknown name \"thinkingBudget\"")) is True
+    assert f(RuntimeError("400 INVALID_ARGUMENT: thinking_budget unsupported")) is True
+    assert f(_thinking_400("Request payload size exceeds the limit")) is False
+    assert f(_not_enabled_error()) is False
+    # Not a 400: a 503 mentioning thinking budget is a transient error, not a capability signal.
+    assert f(_err_with_details(503, "UNAVAILABLE", [{"m": "thinking_budget"}])) is False
+    assert f(RuntimeError("thinking budget hit")) is False
+
+
+def test_ladder_thinking_budget_rejected_on_step2_marks_model_and_retries_without_thinking(
+    scripted_client, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = scripted_client([_504(), _thinking_400(), _ok_response(), _504(), _ok_response()])
+    with caplog.at_level(logging.WARNING, logger="cctv_audit.agentic_auditor"):
+        parsed, _ = _run_segment("gemini-4-argon")
+    assert parsed.findings == []
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls] == [
+        (True, 0.0, None),
+        (True, 0.2, 12288),
+        (True, 0.2, None),
+    ]
+    assert agentic_auditor._THINKING_BUDGET_UNSUPPORTED_MODELS == {"gemini-4-argon"}
+    assert agentic_auditor._AGENTIC_UNSUPPORTED_MODELS == set()
+    assert sum("rejects thinking_budget" in r.getMessage() for r in caplog.records) == 1
+    # Later slices: the step-2 retry skips thinking_config straight away.
+    _run_segment("gemini-4-argon")
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls[3:]] == [
+        (True, 0.0, None),
+        (True, 0.2, None),
+    ]
+
+
+def test_ladder_thinking_rejected_on_step2_then_504_falls_back_to_static(scripted_client) -> None:
+    client = scripted_client([_504(), _thinking_400(), _504(), _ok_response()])
+    _run_segment("gemini-4-argon")
+    assert [(c.agentic, c.temperature, c.thinking_budget) for c in client.calls] == [
+        (True, 0.0, None),
+        (True, 0.2, 12288),
+        (True, 0.2, None),
+        (False, 0.0, None),
+    ]
+
+
+def test_ladder_primary_never_sends_thinking_config_so_agentic_not_enabled_is_one_call(scripted_client) -> None:
+    client = scripted_client([_not_enabled_error(), _ok_response()])
+    _run_segment("gemini-3.1-pro-preview")
+    assert [(c.agentic, c.thinking_budget) for c in client.calls] == [(True, None), (False, None)]
+    assert agentic_auditor._THINKING_BUDGET_UNSUPPORTED_MODELS == set()
+    assert agentic_auditor._AGENTIC_UNSUPPORTED_MODELS == {"gemini-3.1-pro-preview"}
+
+
+def test_ladder_non_thinking_400_still_raises_after_one_call(scripted_client) -> None:
+    client = scripted_client([_thinking_400("Request payload size exceeds the limit"), _ok_response()])
+    with pytest.raises(genai_errors.ClientError, match="payload size"):
+        _run_segment()
+    assert len(client.calls) == 1
+    assert agentic_auditor._THINKING_BUDGET_UNSUPPORTED_MODELS == set()

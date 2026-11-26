@@ -23,18 +23,23 @@ the canonical `CHAGEE_CCTV_Cloud_Auditor_Prompt_v1.0` in English:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
+import math
 import os
+import random
 import re
 import time
+import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Protocol, Sequence
+from typing import Any, Awaitable, Callable, List, Optional, Protocol, Sequence
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
 from .config import config, extract_spreadsheet_id
-from .gcp import get_genai_client
+from .gcp import WorkspaceConfigError, get_genai_client
 
 logger = logging.getLogger("cctv_audit.prompt_manager")
 
@@ -47,6 +52,174 @@ _SHEET_RANGE_CACHE_TTL_SEC = 300.0  # 5 minutes
 # Tab 0 pointer read and the rules-tab read of a turn; a re-uploaded file is picked up within 60s.
 _GCS_WORKBOOK_CACHE: dict[str, tuple[float, dict[str, list[list[str]]]]] = {}
 _GCS_WORKBOOK_CACHE_TTL_SEC = 60.0
+
+
+class MasterSheetUnavailableError(RuntimeError):
+    """Raised when a configured non-empty Master SOP Sheet / GCS workbook cannot be loaded
+    before the 45s monotonic deadline and no fresh (<1800s) in-process snapshot exists."""
+
+    def __init__(self, message: str, *, is_config_error: bool = False) -> None:
+        super().__init__(message)
+        self.is_config_error = is_config_error
+
+
+class MasterSheetConfigError(MasterSheetUnavailableError, ValueError):
+    """Deterministic 400/401/403/404 or empty/missing tab configuration error (0 infra retries, bypasses
+    the 30m cache). Inherits BOTH MasterSheetUnavailableError (RuntimeError) AND ValueError so existing
+    `except ValueError:` callers keep working."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, is_config_error=True)
+
+
+# Master SOP Sheet read budget (design §2.2.1, R13-H-02): every load shares one monotonic deadline;
+# each attempt gets a socket/await timeout of min(8s, remaining - 0.5s); up to 4 jittered retries
+# (b * U(0.5, 1.0), b in 1/2/4/8 s) and no retry is started without sleep + 2.5s of budget left. The
+# worst case therefore ends inside 45s, well before the callers' 55s outer `asyncio.wait_for`.
+MASTER_SHEET_DEADLINE_SEC = 45.0
+MASTER_SHEET_OUTER_TIMEOUT_SEC = 55.0
+MASTER_SHEET_ATTEMPT_TIMEOUT_SEC = 8.0
+MASTER_SHEET_BACKOFF_BASES: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+# Last-known-good resolved configs, strictly in-process memory (F-19: never a GCS/disk cache, so an
+# expired rule set can never be resurrected by another process). Keys: (sheet_id, "__ACTIVE__") for
+# the Tab0-active config and (sheet_id, "full:<tab>") per rules tab. Value: (monotonic_ts, wall_ts, cfg).
+_LAST_KNOWN_GOOD_CONFIG_CACHE: dict[tuple[str, str], tuple[float, float, "PromptModelConfig"]] = {}
+_LAST_KNOWN_GOOD_CACHE_TTL_SEC = 1800.0
+_LKG_ACTIVE_KEY = "__ACTIVE__"
+# Socket timeout handed to the Sheets HTTP client of the attempt in flight (copied into the worker
+# thread by `asyncio.to_thread`).
+_SHEETS_ATTEMPT_TIMEOUT_SEC: contextvars.ContextVar[float] = contextvars.ContextVar(
+    "cctv_sheets_attempt_timeout_sec", default=MASTER_SHEET_ATTEMPT_TIMEOUT_SEC
+)
+# Indirection so tests can drive the deadline with a fake clock without touching the event loop's clock.
+_monotonic = time.monotonic
+_RATE_LIMIT_MARKERS = ("ratelimitexceeded", "userratelimitexceeded", "rate_limit_exceeded", "quota exceeded")
+
+
+def clear_prompt_manager_caches() -> None:
+    """Drops every module-level cache (sheet ranges, GCS workbooks, dropdown memo, last-known-good)."""
+    _SHEET_RANGE_CACHE.clear()
+    _GCS_WORKBOOK_CACHE.clear()
+    _LAST_KNOWN_GOOD_CONFIG_CACHE.clear()
+    _VALID_SHEET_CACHE.clear()
+    _COUNTRY_OVERRIDES_LKG_CACHE.clear()
+
+
+def _http_status_of_exc(exc: BaseException) -> Optional[int]:
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    if status is None:
+        status = getattr(exc, "status_code", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    blob = str(exc)
+    content = getattr(exc, "content", b"")
+    if isinstance(content, (bytes, bytearray)):
+        blob += content.decode("utf-8", "replace")
+    elif content:
+        blob += str(content)
+    lowered = blob.lower()
+    return any(marker in lowered for marker in _RATE_LIMIT_MARKERS)
+
+
+def is_master_sheet_config_failure(exc: BaseException) -> bool:
+    """True for deterministic configuration faults that no retry can fix (fast-fail, no cache):
+    Workspace identity/access/quota errors, HTTP 400/401/404, HTTP 403 that is not a rate limit, and a
+    corrupt or structurally invalid workbook (`ValueError`, incl. a missing Tab0). Everything else
+    (timeouts, 408/429/5xx, rate-limit 403, network errors) is transient."""
+    if isinstance(exc, MasterSheetUnavailableError):
+        return bool(exc.is_config_error)
+    if isinstance(exc, WorkspaceConfigError):
+        return True
+    status = _http_status_of_exc(exc)
+    if status in (400, 401, 404):
+        return True
+    if status == 403:
+        return not _is_rate_limited(exc)
+    if status is not None:
+        return False
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return False
+    return isinstance(exc, (ValueError, FileNotFoundError, PermissionError))
+
+
+def _cache_key_tab(tab_name: str) -> str:
+    return f"full:{tab_name}"
+
+
+def _store_last_known_good(sheet_id: str, keys: Sequence[str], cfg: "PromptModelConfig") -> None:
+    entry = (_monotonic(), time.time(), cfg.model_copy(deep=True))
+    for key in keys:
+        _LAST_KNOWN_GOOD_CONFIG_CACHE[(sheet_id, key)] = entry
+
+
+def _lookup_last_known_good(sheet_id: str, key: str) -> Optional[tuple[str, "PromptModelConfig"]]:
+    """`(cached_utc_iso, cfg_copy)` for a snapshot younger than 1800s, else None (expired entries dropped)."""
+    hit = _LAST_KNOWN_GOOD_CONFIG_CACHE.get((sheet_id, key))
+    if hit is None:
+        return None
+    mono_ts, wall_ts, cfg = hit
+    if _monotonic() - mono_ts >= _LAST_KNOWN_GOOD_CACHE_TTL_SEC:
+        _LAST_KNOWN_GOOD_CONFIG_CACHE.pop((sheet_id, key), None)
+        return None
+    cached_iso = datetime.fromtimestamp(wall_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return cached_iso, cfg.model_copy(deep=True)
+
+
+async def call_master_sheet_with_deadline(
+    op_label: str,
+    make_call: Callable[[], Awaitable[Any]],
+    *,
+    deadline: float,
+    sheet_id: str = "",
+) -> Any:
+    """Runs one Master SOP read under the shared monotonic `deadline` (design §2.2.1).
+
+    Config faults (`is_master_sheet_config_failure`) raise `MasterSheetConfigError` after 1 attempt;
+    transient faults are retried with `MASTER_SHEET_BACKOFF_BASES[i] * U(0.5, 1.0)` sleeps (awaited on
+    the event loop) while `remaining >= sleep + 2.5s`; exhaustion raises `MasterSheetUnavailableError`.
+    Every timeout is mapped to `MasterSheetUnavailableError`, never left to an outer `wait_for`."""
+    attempt = 0
+    last_exc: Optional[BaseException] = None
+    while True:
+        remaining = deadline - _monotonic()
+        if remaining <= 0.5:
+            break
+        attempt_timeout = max(0.5, min(MASTER_SHEET_ATTEMPT_TIMEOUT_SEC, remaining - 0.5))
+        token = _SHEETS_ATTEMPT_TIMEOUT_SEC.set(attempt_timeout)
+        try:
+            return await asyncio.wait_for(make_call(), timeout=attempt_timeout)
+        except MasterSheetConfigError:
+            raise
+        except Exception as exc:
+            if is_master_sheet_config_failure(exc):
+                raise MasterSheetConfigError(
+                    f"Master SOP source {sheet_id!r}: {op_label} failed with a configuration error "
+                    f"({exc.__class__.__name__}: {exc}); fix the sheet id / sharing / tab contents and retry"
+                ) from exc
+            last_exc = exc
+            logger.warning(
+                "Master SOP source %s: %s attempt %d failed transiently (%s: %s)",
+                sheet_id, op_label, attempt + 1, exc.__class__.__name__, exc,
+            )
+        finally:
+            _SHEETS_ATTEMPT_TIMEOUT_SEC.reset(token)
+        if attempt >= len(MASTER_SHEET_BACKOFF_BASES):
+            break
+        sleep_s = MASTER_SHEET_BACKOFF_BASES[attempt] * random.uniform(0.5, 1.0)
+        attempt += 1
+        if deadline - _monotonic() < sleep_s + 2.5:
+            break
+        await asyncio.sleep(sleep_s)
+    detail = f"{last_exc.__class__.__name__}: {last_exc}" if last_exc is not None else "deadline exhausted"
+    raise MasterSheetUnavailableError(
+        f"Master SOP source {sheet_id!r} unavailable: {op_label} did not succeed within the "
+        f"{MASTER_SHEET_DEADLINE_SEC:.0f}s budget after {attempt + 1 if last_exc is not None else attempt} attempt(s) ({detail})"
+    )
 
 
 class VisualScanTarget(BaseModel):
@@ -68,6 +241,12 @@ class SopRuleItem(BaseModel):
     check_instruction: str = Field(description="Verbatim markdown SOP check instruction and tables")
     pass_criteria: str = Field(default="", description="Criteria for COMPLIANT")
     fail_criteria: str = Field(default="", description="Criteria for VIOLATION")
+    merge_window_sec: int = Field(
+        default=0,
+        ge=0,
+        le=3600,
+        description="Optional Col J: intra-video merge window in seconds for same-person/same-subtype repeats (0 = no time-window merge)",
+    )
 
 
 class PromptModelConfig(BaseModel):
@@ -80,6 +259,16 @@ class PromptModelConfig(BaseModel):
     visual_scan_targets: List[VisualScanTarget] = Field(default_factory=list)
     rules: List[SopRuleItem] = Field(default_factory=list)
     system_instruction: str = Field(default="")
+    # Where the rules came from: "bundled_zero_gws" (no sheet configured), "master_sheet/<tab>" (live
+    # read) or "cache@<UTC>/<tab>" (in-process last-known-good snapshot served after a transient failure).
+    prompt_source: str = Field(default="")
+    # M4 / Module 5: active country override profile (empty = global baseline rules).
+    country_code: str = Field(default="")
+    matched_country_folder: str = Field(default="")
+    country_exempt_items: List[str] = Field(default_factory=list)
+    country_disabled_rule_ids: List[str] = Field(default_factory=list)
+    country_match_note: str = Field(default="")
+    base_prompt_version: str = Field(default="")
 
 
 TAB0_TITLE = "Tab0_Version_Control"
@@ -123,6 +312,40 @@ PROMPT_TAB_ALIASES: dict[str, str] = {
     "Prompt_v2.5_Archive_Baseline": "Prompt_v2.5_归档基准",
     "Prompt_v2.5_归档基准": "Prompt_v2.5_Archive_Baseline",
 }
+# M4 / Module 5 (F-09 / F-25): exact tab names only. NEVER match by a `Tab5` prefix: the legacy
+# `Tab5_Portal_Links` tab of live Master Sheets must stay untouched.
+TAB5_COUNTRY_OVERRIDES_TITLE = "Tab5_Country_Overrides"
+TAB5_COUNTRY_OVERRIDES_ALIASES: tuple[str, ...] = (
+    "Tab5_Country_Overrides",
+    "Tab5_国家豁免配置表",
+)
+COUNTRY_OVERRIDE_HEADERS: tuple[str, ...] = (
+    "Country_Code",       # Col A (0): e.g. "SG", "MY"
+    "Folder_Keywords",    # Col B (1): comma-separated folder aliases ("singapore, singapor, sg, 新加坡")
+    "Exempt_Items",       # Col C (2): comma-separated subset of {"MASK", "GLOVES"}
+    "Disabled_Rule_IDs",  # Col D (3): comma-separated rule IDs disabled entirely ("A5, D2")
+    "Extra_Prompt_Note",  # Col E (4): optional country note injected into the Step 3 override block
+    "Enabled",            # Col F (5): "ENABLED" | "PAUSED" (auto-seeded sample rows are always PAUSED)
+)
+DEFAULT_TAB5_SAMPLE_ROWS: tuple[tuple[str, ...], ...] = (
+    (
+        "SG",
+        "singapore, singapor, sg, 新加坡",
+        "MASK, GLOVES",
+        "",
+        "Singapore stores exempt routine mask & gloves; bare-hand ready-to-eat ingredient contact graded NORMAL under C1.",
+        "PAUSED",
+    ),
+    (
+        "MY",
+        "malaysia, my, 马来西亚",
+        "MASK, GLOVES",
+        "",
+        "Malaysia stores exempt routine mask & gloves; bare-hand ready-to-eat ingredient contact graded NORMAL under C1.",
+        "PAUSED",
+    ),
+)
+TAB5_A1_RANGE = "A1:F200"
 
 
 def _alias_candidates_for_tab(tab_name: str) -> list[str]:
@@ -131,7 +354,14 @@ def _alias_candidates_for_tab(tab_name: str) -> list[str]:
     if not cleaned:
         return []
     out: list[str] = [cleaned]
-    for group in (TAB0_ALIASES, TAB2_ALIASES, TAB3_ALIASES, TAB4_ALIASES, PROMPT_STANDARD_ALIASES):
+    for group in (
+        TAB0_ALIASES,
+        TAB2_ALIASES,
+        TAB3_ALIASES,
+        TAB4_ALIASES,
+        PROMPT_STANDARD_ALIASES,
+        TAB5_COUNTRY_OVERRIDES_ALIASES,
+    ):
         if cleaned in group:
             for item in group:
                 if item not in out:
@@ -144,7 +374,14 @@ def _alias_candidates_for_tab(tab_name: str) -> list[str]:
 
 def _populate_workbook_tab_aliases(tabs: dict[str, list[list[str]]]) -> dict[str, list[list[str]]]:
     """Populates both canonical English and legacy Chinese tab keys on an in-memory workbook dict."""
-    for group in (TAB0_ALIASES, TAB2_ALIASES, TAB3_ALIASES, TAB4_ALIASES, PROMPT_STANDARD_ALIASES):
+    for group in (
+        TAB0_ALIASES,
+        TAB2_ALIASES,
+        TAB3_ALIASES,
+        TAB4_ALIASES,
+        PROMPT_STANDARD_ALIASES,
+        TAB5_COUNTRY_OVERRIDES_ALIASES,
+    ):
         present = next((t for t in group if t in tabs), None)
         if present is not None:
             for alias in group:
@@ -165,7 +402,12 @@ SCHEDULED_RULE_HEADERS: tuple[str, ...] = (
     "Supervisor_Email",
     "Enabled",
     "Last_Run_Status",
+    "Max_Concurrent_Stores",
 )
+# M5 (design §5.1): Col J `Max_Concurrent_Stores` -- blank/missing = 10, valid integers 1..50.
+DEFAULT_MAX_CONCURRENT_STORES = 10
+MIN_MAX_CONCURRENT_STORES = 1
+MAX_MAX_CONCURRENT_STORES = 50
 LEGACY_UTC_SCHEDULED_RULE_HEADERS: tuple[str, ...] = (
     "Rule_ID",
     "Rule_Name",
@@ -265,6 +507,12 @@ class ScheduledAuditRule(BaseModel):
     supervisor_email: str = Field(description="Supervisor email for DWD and Chat @-mention")
     enabled: bool = Field(default=True)
     last_run_status: str = Field(default="")
+    max_concurrent_stores: int = Field(
+        default=DEFAULT_MAX_CONCURRENT_STORES,
+        ge=MIN_MAX_CONCURRENT_STORES,
+        le=MAX_MAX_CONCURRENT_STORES,
+        description="Tab2 Col J: per-rule cap on concurrently active stores (1..50, default 10)",
+    )
 
 
 class ScheduledRuleRowError(BaseModel):
@@ -333,6 +581,7 @@ DEFAULT_TAB4_SAMPLE_ROW: tuple[str, ...] = (
     ),
     "Clean red-edged towel taken directly from the dedicated labeled sanitizing bucket used to wipe the ice maker interior; 3-color towels strictly segregated by zone",
     "Towel not taken from the dedicated sanitizing bucket (reused from counter/sink rim) or red/blue/yellow towels cross-used across zones",
+    "0",
 )
 
 class ScheduledEvalRule(BaseModel):
@@ -383,13 +632,13 @@ class ScheduledEvalRowError(BaseModel):
 DEFAULT_VISUAL_SCAN_TARGETS: List[VisualScanTarget] = [
     VisualScanTarget(subject="Personnel", question="How many individuals appear in the frame? Describe each person's gender, hairstyle, attire/PPE traits, and assigned station."),
     VisualScanTarget(subject="Hands & Gloves", question="Are each person's hands bare or gloved? What is the glove color, are there any tears or stains, and what are they holding right now?"),
-    VisualScanTarget(subject="Head, Face & Accessories", question="Are hairnets and masks worn completely and properly? Is any jewelry or accessory worn on the hands or wrists?"),
+    VisualScanTarget(subject="Head, Face & Accessories", question="Are masks worn properly over nose and mouth (unless exempted by active country profile)? Is any prohibited jewelry, watch, ring, bracelet, or decorative accessory worn?"),
     VisualScanTarget(subject="Uniform & PPE Storage", question="Does on-duty attire comply with standards? Are any removed uniforms or aprons left unstored or misplaced?"),
     VisualScanTarget(subject="Hand Contact Sequence", question="List in chronological order every non-food-contact surface, personal item, cleaning tool, equipment component, or food utensil touched by each person's hands."),
     VisualScanTarget(subject="Sink & Cleaning Procedures", question="Is there a physical sink or cleaning task in frame? Record the initial step sequence, net active duration, and closing drying action for each occurrence."),
     VisualScanTarget(subject="Equipment, Containers & Utensils", question="What is the open/closed or storage state of controlled equipment (including top/internal removable parts), containers, measuring tools, and dispensing utensils?"),
     VisualScanTarget(subject="Trash & Floor Environment", question="Are trash bins covered and free of overflow? Are the floor and operating zones clean and orderly?"),
-    VisualScanTarget(subject="Consumables, Container Color Codes & Personal Items", question="What are the towel color codes, source containers, and spray/chemical bottle colors and labels used during tasks? Are any personal items present in the operating area?"),
+    VisualScanTarget(subject="Consumables, Container Color Codes & Personal Items", question="What are the towel color codes, source containers, and spray/chemical bottle colors and labels used during tasks? Are any personal items present in the operating area, or is any staff member at the Front Bar (POS/Order Zone) using a personal mobile phone while simultaneously attending a customer?"),
     VisualScanTarget(subject="Customer & Beverage Handover Flow", question="Is there any customer interaction or beverage handover? Record the response and transition timestamps at each stage."),
 ]
 
@@ -400,57 +649,48 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
     # ───────────────────────── [A] Handwashing & Hand Hygiene (Week 1 Core Module) ─────────────────────────
     SopRuleItem(
         rule_id="A1",
-        name="A1 · Mandatory Handwashing Trigger Scenarios (Param 1.5.5 + Reference Case 1)",
+        name="A1 · High-Risk Cross-Contamination Handwashing Triggers",
         category="[A] Handwashing & Hand Hygiene (Week 1 Core Module)",
-        severity="RED_LINE",
+        severity="NORMAL",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=0,
         check_instruction=(
-            "When any of the following scenarios occurs, **immediately open a 5-minute monitoring window** and track the staff member second by second:\n\n"
-            "**High-Risk Contamination Triggers (RED_LINE)**\n"
-            "- **Touching head, face, or personal accessories**: touching hair, adjusting spectacles/glasses, touching face/mouth/nose, touching or pulling mask, coughing or sneezing into hands\n"
-            "- **Using the same paper towel to wipe face/sweat first and then continuing to wipe hands**\n"
-            "- **Touching non-food-contact barriers and handles**: touching the front bar transparent spit guard, door handles/curtains, or outer equipment frames\n"
-            "- Handling trash bags, touching trash bins or trash drawers (**including handles**), or lining trash bins\n"
-            "- Picking up items from the floor / touching the floor or floor utility baskets\n"
-            "- **Using or holding cleaning tools**: holding a mop, floor squeegee, broom, or cleaning the grease trap\n"
-            "- Stepping onto operating countertops\n\n"
-            "**Routine Triggers**\n"
-            "- **Starting shift / entering work zone (Partner enter work, on the switch: staff enters work area and turns on equipment power switches; handwashing must occur before donning gloves or touching any food-contact tools)**\n"
-            "- **Returning from break / after using a mobile phone**\n"
-            "- **After using the restroom**\n"
-            "- **After handling cash / POS register**\n"
-            "- After completing any cleaning task\n"
-            "- After gloves are torn or contaminated\n\n"
-            "- ⚠️ **[Exhaustive Enumeration of Co-Occurring Contamination Sources (Never Swallow Micro-Actions)]**: If the same staff member performs multiple contamination-contact actions within an unwashed window (e.g., using a mobile phone AND touching hair/spectacles, touching the bar spit guard, touching a door handle, or holding a mop within seconds of each other), when outputting `A1`/`A2` evidence you **must list every observed contamination trigger action and its exact timestamp**, never reporting only the salient phone use while omitting touching hair, spectacles, spit guard, or mop!"
+            "**[Trigger Definition Clause — Emit Violations Under A2 Only]**: `A1` defines the **ONLY 9 high-risk cross-contamination triggers** that open a 5-minute handwashing window (report unwashed violations under `A2`; never double-report `A1` + `A2`):\n"
+            "1. Picking up items from the floor;\n"
+            "2. Hand touches the floor;\n"
+            "3. Hand touches a trash bin body/lid/interior, trash bag, or reaches inside an under-counter trash drawer (**EXPLICIT EXTERIOR HANDLE EXEMPTION**: pulling or pushing **only the exterior handle** of an under-counter trash drawer without touching the drawer interior, bin liner, or waste is **NOT contamination and is 100% EXEMPT**);\n"
+            "4. Hand touches nose / rubbing nose / picking nose consecutively for > 3 seconds, OR sneezing into hands (sneezing is an immediate droplet trigger without a 3s threshold);\n"
+            "5. Using a nose inhaler;\n"
+            "6. Picking ears (touching ears consecutively for > 3 seconds);\n"
+            "7. Scratching hair (touching hair consecutively for > 3 seconds);\n"
+            "8. Handling cleaning tools: mop, mop buckets, broom, dustpan, floor scraper, or brush for cleaning grease trap located underneath sink or floor trap;\n"
+            "9. Wiping whole face (touching the whole face area consecutively for > 3 seconds).\n\n"
+            "- **Rule-Local `>3s` Uncertainty Exemption (Overrides Principles 1, 2, 4 & Step 2)**: For items 4 (nose), 6 (ears), 7 (hair), and 9 (whole face), if contact lasts `1–3 seconds` or occlusion/backlighting prevents confirming continuous contact `> 3 seconds`, **DO NOT open a window and DO NOT report**.\n"
+            "- **Explicit Non-Trigger Exemptions**: Do NOT open a handwash window for entering work zone / turning on switches, returning from breaks, cash/POS, touching a mobile phone, brief `<=3s` hair/face touch, adjusting spectacles/glasses, pulling/adjusting mask, touching the front bar transparent spit guard, door handles/curtains, equipment outer frames, or pulling/pushing only the exterior handle of an under-counter trash drawer."
         ),
-        pass_criteria="Completes standard 5-step handwashing within the 5-minute monitoring window after turning on equipment switches at shift start (before gloving) and after any contamination trigger above",
-        fail_criteria="Dons gloves or touches food-contact tools after entering work zone and turning on switches without handwashing (before starting shift), or fails to wash hands after touching hair/spectacles/spit guard/mop/phone/trash bin (list all co-occurring triggers; leaving frame -> UNVERIFIED; window truncated -> UNVERIFIED)",
+        pass_criteria="Washes hands at a physical sink within 5 minutes after any of the 9 high-risk contamination triggers before gloving or touching food-contact tools (exterior trash-drawer handle and <=3s uncertain touches are exempt)",
+        fail_criteria="Unpaired high-risk 9-item contamination trigger retained for manual review when not already merged into an A2 unwashed-resumption RED_LINE (leaving frame or clip end -> report under A2 UNVERIFIED)",
     ),
     SopRuleItem(
         rule_id="A2",
-        name="A2 · Violation Determination (Three-Element Chain)",
+        name="A2 · Post-Contamination Unwashed Resumption / Direct Gloving",
         category="[A] Handwashing & Hand Hygiene (Week 1 Core Module)",
         severity="RED_LINE",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=0,
         check_instruction=(
-            "Within the 5-minute monitoring window, if **all three conditions** hold simultaneously:\n"
-            "1. An `A1` trigger event occurs (record **all** preceding contamination actions and timestamps, such as touching hair/spectacles, touching the bar spit guard, holding a mop, reusing a face-wiped paper towel on hands, or using a mobile phone)\n"
-            "2. **No complete 5-step handwashing procedure is observed**\n"
-            "3. The staff member **directly dons gloves** OR **resumes touching food-contact tools/equipment/beverage preparation** (record timestamp)\n"
+            "Within the 5-minute window after an `A1` 9-item trigger, report **`A2` (`RED_LINE`)** iff **all three conditions** hold:\n"
+            "1. One of the 9 high-risk `A1` contamination triggers occurs (`timestamp_in_clip` = first second of the trigger; list all co-occurring `A1` triggers; outside rule-local `>3s` exemptions, **suspected contact is never exempted** from `A2` tracking once confirmed `>3s` or on immediate triggers 1/2/3/5/8);\n"
+            "2. **Zero physical-sink running-water handwashing action** occurs in the window (**Key Split**: if the staff member washes hands under running water at a sink — even with dry-hand soap, `<20s` foam scrub, or missing paper-towel dry — **exempt `A2` `RED_LINE`** and grade step defects under `A3` `NORMAL` only! **Re-Contamination Exception**: after washing hands, re-contaminating hands before gloving or touching utensils (e.g., using a paper towel to **wipe the face first and then wiping hands with the same towel**) -> report **`A2` `RED_LINE`** exclusively, never `A3`);\n"
+            "3. The staff member **directly dons/replaces gloves without handwashing** OR **touches food-contact utensils, ice/ingredients, or prep equipment** (`confirm_timestamp_in_clip` = first second of gloving or utensil contact).\n"
             "   > Food-contact tools & equipment list: ice maker machine door/ice bin, ice bucket, upright chiller/refrigerator door & internal food ingredients, "
-            "tea brewer pot, tea filter net, tea base container, shaker cup, ice scoop, CHAGEE paper cups, straws, measuring cups, bar spoons, strainers\n\n"
-            "→ **RED_LINE Violation**\n\n"
-            "> [!HIGH-RECALL RULES]\n"
-            "> - **[Reusing Face-Wiped Paper Towel on Hands = Mandatory Cross-Contamination Report]**: If a staff member washes hands, takes a paper towel to **wipe their face/mouth/nose first, and then uses the same paper towel to dry hands before donning gloves, opening the ice maker, or resuming beverage prep**, the hands are re-contaminated by the face — must report `A2` (`CONFIRMED`) RED_LINE violation!\n"
-            "> - **[List All Co-Occurring Triggers]**: If before directly donning gloves or touching the ice maker/chiller/bar utensils the staff member both used a phone AND touched hair/spectacles/spit guard/mop, list all contamination sources in the `A2` evidence (or split into separate rows); never let phone use mask other triggers.\n"
-            "> - If the staff member **leaves the frame** after the trigger, mark `UNVERIFIED · Destination after contamination unknown` and **still report**.\n"
-            "> - If the video ends within the 5-minute window, mark `UNVERIFIED · Monitoring window truncated` and **still report**.\n"
-            "> - **'Directly donning gloves without handwashing' is itself an independent violation** (Param 1.5.3), even if no food is touched afterward."
+            "tea brewer pot, tea filter net, tea base container, shaker cup, ice scoop, CHAGEE paper cups, straws, measuring cups, bar spoons, strainers\n"
+            "- If after a valid `A1` trigger the staff leaves frame or the clip ends within 5 minutes with neither sink handwashing nor utensil/glove contact observed, emit `A2` `UNVERIFIED` (fill `unverified_observed` and `unverified_missing`)."
         ),
-        pass_criteria="Completes 5-step handwashing and dries hands one-way with a clean paper towel after any trigger event before donning fresh gloves or touching the ice maker/chiller/food-contact tools",
-        fail_criteria="Directly dons gloves (1.5.3) or touches ice maker/chiller ingredients/bar utensils (1.5.5 RED_LINE) without handwashing after touching hair/spectacles/spit guard/mop/phone, or wipes face then hands with the same paper towel before donning gloves and resuming work",
+        pass_criteria="Performs running-water handwashing at a physical sink after any A1 9-item high-risk trigger before donning gloves or touching ice maker, chiller ingredients, or food-contact utensils",
+        fail_criteria="Directly dons/replaces gloves or touches food-contact utensils/ingredients with zero sink handwashing after any A1 9-item trigger, or wipes face then hands with the same paper towel before gloving/resuming prep (RED_LINE; leaving frame or truncated window -> UNVERIFIED)",
     ),
     SopRuleItem(
         rule_id="A3",
@@ -459,39 +699,41 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="NORMAL",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=0,
         check_instruction=(
-            "Verify and output every handwashing instance item by item:\n"
+            "Whenever a staff member performs handwashing at a physical sink, verify each step (`NORMAL`):\n"
             "| # | Step | Verification Point | Common Violation |\n"
             "|---|---|---|---|\n"
-            "| 1 | **Wet hands first (must precede soap)** | **In the first 3s at the sink, both hands must be placed under running faucet water to wet/rinse first**, before pressing the soap dispenser | **Applying soap with dry hands without wetting first (apply soap before wet hand / not rinse hand before applying handwashing gel) = mandatory sequence violation** |\n"
-            "| 2 | Apply handwashing soap | Presses soap dispenser / applies handwashing gel after wetting hands | Rinses with water only without soap (e.g., 2s water rinse then leaves) |\n"
-            "| 3 | **Scrub with foam >= 20 seconds** | **Exclude wetting, soap pressing & final rinsing time; measure only net foam-rubbing duration** (`soap rubbing start -> hands enter running water to rinse`) | **Net foam scrubbing < 20s (including 15–22s borderline range, strictly reported per Principle 4)** |\n"
-            "| 4 | Rinse with clean running water | Rinses off foam completely | Wipes dry immediately after applying soap |\n"
-            "| 5 | **Dry with paper towel (mandatory closing check)** | After rinsing off foam, **must pull a clean paper towel from dispenser to thoroughly dry both hands (dry hands with hand towel)** | **Failing to dry hands with a paper towel after washing (shaking / air-drying / wiping on cloth or apron / directly donning gloves) = missing step; or wiping face then hands with same towel** |\n\n"
-            "- Handwashing must occur at a **physical sink with visible running water**; wiping with a towel != handwashing; washing gloved hands != handwashing.\n"
-            "- **[Step Sequence & First 3s / Last 5s Slow-Motion Check]**: When any staff member approaches the sink:\n"
-            "  1. **First 3s (Wet vs. Soap)**: Do hands enter running water first, or **reach directly for the soap dispenser with dry hands (apply soap before wet hand)**? If dry hands press soap first, report an independent `A3` (`CONFIRMED`) sequence violation!\n"
-            "  2. **Middle phase (Net foam scrubbing)**: Never count total standing time at the sink as scrubbing time; if net foam rubbing is < 20s (including 15–22s borderline), report `A3` (`CONFIRMED`). **If the same staff member washes hands twice at different times and both are < 20s, emit 2 separate `A3` Finding rows — never merge them!**\n"
-            "  3. **Last 5s (Paper towel drying)**: After rinsing, does the staff member pull a clean paper towel to dry hands? If they leave or grab items/gloves **without drying hands with a paper towel**, report an independent `A3` (`CONFIRMED`, `not dry hand with hand towel after handwashing`)!\n"
-            "- Missing any step or **wrong step order** (soap before wetting, no paper towel drying) → 🟡 Common Deviation (non-RED_LINE, mandatory report; state both if both occur)."
+            "| 1 | **Wet hands first (must precede soap)** | **In the first 3s at the sink, both hands must enter running faucet water to wet first** before pressing soap | **Applying soap with dry hands without wetting first (apply soap before wet hand / not rinse hand before applying handwashing gel) = sequence violation** |\n"
+            "| 2 | Apply handwashing soap | Presses soap dispenser / gel after wetting hands | Rinses with water only without soap (e.g., 2s water rinse then leaves) |\n"
+            "| 3 | **Scrub with foam >= 20 seconds** | **Measure only net foam-rubbing duration** (`soap rub start -> hands enter water to rinse`), excluding wetting & rinsing | **Net foam scrubbing < 20s (including 15–22s borderline per Principle 4)** |\n"
+            "| 4 | Rinse with clean running water | Rinses off foam completely | Wipes dry immediately after soap |\n"
+            "| 5 | **Dry with paper towel (closing check)** | After rinsing, **pull a clean paper towel from dispenser to dry both hands (dry hands with hand towel)** | **Failing to dry hands with paper towel after washing (not dry hand with hand towel: shaking / air-drying / wiping on cloth or apron / directly donning gloves)** |\n\n"
+            "- Handwashing requires a **physical sink with running water**; wiping with a towel != handwashing; washing gloved hands != handwashing (Note: wiping face then hands with the same towel is graded exclusively under `A2` `RED_LINE`, never `A3`).\n"
+            "- **[Step Sequence & First 3s / Last 5s Slow-Motion Check]**:\n"
+            "  1. **First 3s**: Do hands wet under water first, or press soap with dry hands (`apply soap before wet hand`)?\n"
+            "  2. **Middle phase**: Measure net foam rubbing only; if the same staff washes twice and both are `< 20s`, emit 2 separate `A3` rows.\n"
+            "  3. **Last 5s**: Confirm clean paper towel drying (`not dry hand with hand towel after handwashing` -> `A3`)."
         ),
         pass_criteria="At a physical sink: wet hands under running water first -> apply soap -> net foam scrubbing >= 20s (excluding wetting and rinsing) -> rinse with clean water -> pull clean paper towel to thoroughly dry hands (each handwash evaluated independently)",
-        fail_criteria="Presses soap dispenser with dry hands before wetting (apply soap before wet hand), net foam scrubbing < 20s (report each occurrence separately), fails to dry hands with paper towel after washing (not dry hand with hand towel), wipes face then hands with same towel, or wipes hands on rag/apron",
+        fail_criteria="Presses soap dispenser with dry hands before wetting (apply soap before wet hand), net foam scrubbing < 20s (report each occurrence separately), fails to dry hands with paper towel after washing (not dry hand with hand towel), or wipes hands on rag/apron",
     ),
     SopRuleItem(
         rule_id="A4",
         name="A4 · Glove Usage Compliance (Param 1.6)",
         category="[A] Handwashing & Hand Hygiene (Week 1 Core Module)",
-        severity="RED_LINE",
+        severity="NORMAL",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=300,
         check_instruction=(
-            "- Must wear gloves when handling food or food-contact ice/surfaces\n"
-            "- **Must immediately replace with a fresh pair of gloves after handwashing** (reusing old gloves after washing hands = violation)\n"
-            "- Must immediately replace gloves whenever torn or contaminated"
+            "- Must wear gloves when handling food or food-contact ice/surfaces (`sub_item=\"GLOVE_WEAR\"`, `NORMAL`)\n"
+            "- **Must immediately replace with a fresh pair of gloves after handwashing** (washing hands then reusing old gloves = `A4` `NORMAL`, `sub_item=\"GLOVE_CHANGE\"`; directly gloving after `A1` contamination *without* handwashing = `A2` `RED_LINE`)\n"
+            "- Must immediately replace gloves whenever torn or after contacting any `A1` 9-item contamination source (`sub_item=\"GLOVE_CHANGE\"`)\n"
+            "- **Bare-Hand Visual Verification (Rule-Local Uncertainty Exemption)**: Before logging bare hands in `person_trajectories` or `findings`, inspect an unobstructed **open-view frame within ±5s** (hands in open air while approaching/leaving, clear of dark equipment cavities/rims and attire where black/dark gloves blend into dark backgrounds while bare wrists/forearms stay lit). Report bare-handed ONLY when open-view frames show natural skin tone continuous from wrist across palm/fingers with no wrist cuff boundary; never infer glove removal from temporary occlusion, and if lighting/distance cannot distinguish dark or translucent gloves from skin, **DO NOT report**."
         ),
-        pass_criteria="Wears gloves throughout food handling and immediately puts on fresh gloves after handwashing or glove contamination",
-        fail_criteria="Handles food or cleans interior food-contact surfaces bare-handed, reuses old gloves after handwashing, or fails to replace contaminated/torn gloves",
+        pass_criteria="Wears gloves throughout food handling and immediately puts on fresh gloves after handwashing or 9-item high-risk glove contamination/tearing",
+        fail_criteria="Handles food or cleans interior food-contact surfaces without wearing required gloves, reuses old gloves after handwashing, or fails to replace torn/9-item-contaminated gloves",
     ),
     SopRuleItem(
         rule_id="A5",
@@ -500,6 +742,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="NORMAL",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=0,
         check_instruction=(
             "- Track handwashing timestamps for each staff member and compute intervals between consecutive washes\n"
             "- Interval > 2 hours → violation\n"
@@ -516,6 +759,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="NORMAL",
         detection_type="presence",
         requires_full_context=False,
+        merge_window_sec=0,
         check_instruction=(
             "Observe the machine brand badge, panel shape, water curtain structure, evaporator grid layout, and door opening mechanism:\n"
             "- Output: `Model = Langtuo` / `Manitowoc (HT1000)` / `Manitowoc (Indigo NXT)` / `Unconfirmed`\n"
@@ -539,6 +783,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=0,
         check_instruction=(
             "| # | Step | Key Verification Point |\n"
             "|---|---|---|\n"
@@ -568,6 +813,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=0,
         check_instruction=(
             "| # | Step | Key Verification Point |\n"
             "|---|---|---|\n"
@@ -595,23 +841,24 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=0,
         check_instruction=(
-            "- Must **independently track and compute sanitizer contact/soak duration for each of the 5 core components** (`[Component] Spray HH:MM:SS -> First Wipe/Scrub/Reinstall HH:MM:SS = Actual X min Y sec`):\n"
+            "- **Independently track sanitizer soak duration for each of the 5 core components** (`[Component] Spray HH:MM:SS -> First Wipe/Scrub/Reinstall HH:MM:SS = Actual X min Y sec`):\n"
             "  1. **Upper horizontal white water distribution tube (`water distribution tube`)**\n"
             "  2. **Front door panel / white inner cover (`door panel / white cover`, including panels on top of the ice maker or counter)**\n"
             "  3. **White grooved water curtain (`water curtain`)**\n"
             "  4. **Interior of ice maker door / ice bin door liner (`interior of ice maker door`)**\n"
             "  5. **Machine interior cavity & evaporator grid (`all interior / evaporator grid / water trough`)**\n"
             "  - **Manitowoc threshold >= 5 minutes**; **Langtuo / Unconfirmed threshold >= 10 minutes**.\n"
-            "- 🔴 **[Component Soak Lock Blocking Rule (Early Wipe/Scrub/Reinstall of Any Component = Immediate Independent B2 CONFIRMED)]**:\n"
-            "  - Once any of the 5 components is sprayed with sanitizer (or removed for cleaning), it must sit undisturbed for the full required duration (5 or 10 min) before being wiped, scrubbed, rinsed, or reinstalled!\n"
-            "  - Whenever staff before soak completion: (1) **wipe the water distribution tube early (`wipe water distribution tube without waiting 5/10 min`)**; (2) **scrub/wipe/reinstall the white cover / door panel early**; (3) **scrub/wipe/reinstall the water curtain early**; or (4) **wipe and close the interior of the ice maker door early**, **immediately output an independent `B2` (`CONFIRMED`) RED_LINE finding for that component**!\n"
-            "  - **[Never Swallowed by Other Rules]**: Even if `A4` (bare-handed), `B4` (towel source), or `B3` (wrong chemical) is reported in the same timeframe, **always output an independent `B2` finding whenever any component is wiped/scrubbed/reinstalled early!**\n"
+            "- 🔴 **[Component Soak Lock (Early Wipe/Scrub/Reinstall = Immediate Independent B2 CONFIRMED)]**:\n"
+            "  - Once any of the 5 components is sprayed (or removed for cleaning), it must sit undisturbed the full 5/10 min before any wipe, scrub, rinse, or reinstall.\n"
+            "  - If before soak completion staff (1) **wipe the water distribution tube early**; (2) **scrub/wipe/reinstall the white cover / door panel early**; (3) **the water curtain early**; or (4) **wipe and close the interior of the ice maker door early**, **immediately output an independent `B2` (`CONFIRMED`) RED_LINE finding for that component**!\n"
+            "  - **[Never Swallowed]**: still output it even if `A4`, `B4`, or `B3` is reported in the same timeframe.\n"
             "- 🔴 **[Removable Component 'All Four Sides & Thickness Edges' Full Coverage (`Wipe the sides and edges thoroughly`)]**:\n"
-            "  - Per SOP (Langtuo Step 27 `especially at the corners and edges`), when scrubbing/wiping the **white cover / door panel** and **water curtain**, staff must thoroughly wipe front, back, and **all four perimeter frames, lateral thickness edges (`sides of the white cover`), and corner grooves**.\n"
-            "  - If staff only wipe the flat central face **without thoroughly wiping its four lateral edges (`do not wipe the sides of white cover thoroughly`)**, report a separate `B2` (or `B4`) finding!\n"
-            "- **Video ends while soak is in progress (and no early wipe occurred) → `UNVERIFIED · Soak period truncated by end of video`, still report** and note follow-up footage required.\n"
-            "- When exact timing is ambiguous → apply Principle 4 strict rounding and judge as 'insufficient duration'."
+            "  - Per SOP (Langtuo Step 27 `especially at the corners and edges`), the **white cover / door panel** and **water curtain** must be wiped front, back, and **all four perimeter frames, lateral thickness edges (`sides of the white cover`), and corner grooves**.\n"
+            "  - Wiping only the flat central face **without its four lateral edges (`do not wipe the sides of white cover thoroughly`)** → report a separate `B2` (or `B4`) finding!\n"
+            "- **Video ends mid-soak (no early wipe) → `UNVERIFIED · Soak period truncated by end of video`, still report** (follow-up footage required).\n"
+            "- Ambiguous timing → Principle 4 strict rounding = 'insufficient duration'."
         ),
         pass_criteria="Sanitizer contact duration for each of water distribution tube, white cover/door panel, water curtain, interior of door, and interior cavity meets the model threshold (Manitowoc >= 5 min / Langtuo >= 10 min), and wiping of white cover & water curtain thoroughly covers front, back, and all 4 lateral sides/edges",
         fail_criteria="Any component (water distribution tube, white cover, water curtain, interior of ice maker door, interior cavity) is wiped/scrubbed/reinstalled before completing the 5/10-min sanitizer soak (RED_LINE, report B2 per component), or fails to thoroughly wipe the four lateral sides/edges of the white cover or water curtain (do not wipe the sides of white cover thoroughly)",
@@ -623,14 +870,15 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="presence",
         requires_full_context=False,
+        merge_window_sec=300,
         check_instruction=(
-            "- ✅ **Only Permitted Weekly Cleaning Chemical (Sanitiser) Visual Signature**: Per Manitowoc and Langtuo official SOP diagrams, only a **colorless, clear solution** prepared from **Ecolab KAY-5 Sanitizer** is permitted, held in a **white-bodied clear/translucent spray bottle (with pink/red Sanitizer label)** or **clear graduated measuring bucket (3L/8L)** (monthly descaling permits Delimer in a clear bucket).\n"
+            "- ✅ **Only Permitted Weekly Cleaning Chemical (Sanitiser) Visual Signature**: only a **colorless, clear** **Ecolab KAY-5 Sanitizer** solution is permitted, in a **white-bodied clear/translucent spray bottle (with pink/red Sanitizer label)** or **clear graduated measuring bucket (3L/8L)** (monthly descaling: Delimer in a clear bucket).\n"
             "- 🔴 **Strictly Prohibit Multipurpose Cleaner in Yellow Bottle (`Multipurpose chemical in yellow bottle` = Zero-Tolerance RED_LINE)**:\n"
-            "  - A **bright yellow spray bottle (`yellow bottle / yellow spray bottle`)** or **yellow liquid** in the store is **multipurpose detergent / cleaner (`Multipurpose solution`)** and is strictly prohibited on any ice maker component!\n"
-            "  - **[Mandatory Hard Rule]**: Whenever staff are observed holding a **yellow spray bottle / yellow bottle** or non-standard chemical container to spray/apply and wipe/scrub the ice maker **white cover / door panel, upper water distribution tube, water curtain, or interior cavity**, **immediately emit an independent `B3` (`CONFIRMED` RED_LINE) finding** (explicitly stating: used multipurpose chemical in yellow bottle to clean ice maker white cover / distribution tube / components)!\n"
-            "  - **[Never Omit]**: Even if `B2` (insufficient soak time) or `A1` (touching floor items without handwashing) is already reported in the same timeframe, **you must also independently output this `B3` chemical violation — never let `B2`/`A1` swallow it!**\n"
+            "  - A **bright yellow spray bottle (`yellow bottle / yellow spray bottle`)** or **yellow liquid** is **multipurpose cleaner**, prohibited on any ice maker component!\n"
+            "  - **[Mandatory Hard Rule]**: staff using a **yellow spray bottle / yellow bottle** or non-standard chemical container to spray/wipe/scrub the ice maker **white cover / door panel, upper water distribution tube, water curtain, or interior cavity** → **immediately emit an independent `B3` (`CONFIRMED` RED_LINE) finding** (state: yellow-bottle multipurpose chemical used on ice maker)!\n"
+            "  - **[Never Omit]**: even if `B2` (insufficient soak) or `A1` is already reported in the same timeframe, **also output this `B3` chemical violation — never let `B2`/`A1` swallow it!**\n"
             "- 🔴 **Prohibited: Mixed use of multiple chemicals** (`Mixed use of chemicals` = RED_LINE)\n"
-            "- Track **every chemical bottle / spray bottle** appearing in frame, describing its bottle color (white/clear vs. **yellow bottle**), liquid color, and label; if suspicious or unreadable, report `SUSPECTED · Unidentified chemical container`."
+            "- Track **every chemical bottle / spray bottle** in frame (bottle color white/clear vs. **yellow bottle**, liquid color, label); if suspicious or unreadable, report `SUSPECTED · Unidentified chemical container`."
         ),
         pass_criteria="Uses only colorless Ecolab KAY-5 Sanitiser in a white/translucent spray bottle (pink label) or clear graduated bucket throughout (plus Delimer for monthly descaling); never uses a yellow-bottle multipurpose cleaner",
         fail_criteria="Uses multipurpose chemical in a yellow bottle to clean the ice maker white cover, water distribution tube, or interior (RED_LINE, must report B3 independently), mixes multiple chemicals, or uses an unidentified chemical container (SUSPECTED)",
@@ -642,6 +890,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="presence",
         requires_full_context=False,
+        merge_window_sec=0,
         check_instruction=(
             "| Towel Color | Official SOP Designated Use | Storage & Retrieval Requirement |\n"
             "| :---: | :--- | :--- |\n"
@@ -663,16 +912,16 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="presence",
         requires_full_context=False,
+        merge_window_sec=300,
         check_instruction=(
-            "- 🔴 **Ice scoop stored inside ice bin (`stored in ice bins`) = RED_LINE**\n"
-            "- Before and after use, the ice scoop must be returned to its **dedicated storage caddy** with the lid closed immediately\n"
-            "- Ice may only be dispensed using an ice scoop; **scooping ice bare-handed or with a cup is strictly prohibited**\n"
+            "- 🔴 **Ice scoop stored/left inside ice bin (`stored in ice bins`) = RED_LINE** (`sub_item=\"\"`)\n"
+            "- Before and after completing an ice-dispensing task, the ice scoop must be returned to its **covered dedicated storage caddy** (returning the scoop to its dedicated caddy before disengaging / by the last 10 seconds of the clip is **100% COMPLIANT** — do NOT report `B5` and do NOT add to `unclosed_states`)\n"
+            "- Dispense ice only with an ice scoop: **scooping ice with a cup (`sub_item=\"\"`)** or **bare-handed (`sub_item=\"RTE_BAREHAND\"`)** is strictly prohibited (apply A4 bare-hand visual verification)\n"
             "- Ice buckets and ice maker lids must be covered when transporting ice\n"
-            "- 🔴 **Pouring excess ice back into the ice maker or ice bin = violation**\n"
-            "- Ice bin and ice maker lids must be closed promptly after use"
+            "- 🔴 **Pouring excess ice back into the ice maker or ice bin = violation** (`sub_item=\"\"`); ice bin and ice maker lids must be closed promptly after use"
         ),
-        pass_criteria="Dispenses ice only with an ice scoop, returns scoop immediately to its covered dedicated caddy after use, and closes ice bin lid promptly",
-        fail_criteria="Stores ice scoop inside the ice bin (RED_LINE), grabs ice by hand, pours excess ice back into the ice maker/ice bin, or leaves ice bin lid open",
+        pass_criteria="Dispenses ice only with an ice scoop, returns scoop to its covered dedicated caddy after use, keeps ice buckets covered when transporting ice, and closes ice bin lid promptly",
+        fail_criteria="Stores/leaves ice scoop inside the ice bin (RED_LINE), scoops ice with a cup or bare-handed, transports uncovered ice buckets, pours excess ice back into the ice maker/ice bin, or leaves ice bin lid open",
     ),
     # ───────────────────────── [C] Continuous Red-Line Scan (Active Every Week) ─────────────────────────
     SopRuleItem(
@@ -682,21 +931,22 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="presence",
         requires_full_context=False,
+        merge_window_sec=180,
         check_instruction=(
-            "- Reusing dropped tools or utensils from the floor without thorough washing and sanitizing\n"
-            "- Staff **stepping onto operating countertops** and resuming work without sanitizing the surface\n"
-            "- 🔴 **Washing a mop, floor squeegee, or grease trap in a food-prep sink**\n"
-            "- Using food packaging materials to hold chemicals\n"
-            "- Failing to wash hands after high-risk contamination actions (→ see [A])\n"
-            "- Pouring excess ingredients back into original packaging\n"
-            "- 🔴 **Fingers touching the interior wall of a customer beverage cup**\n"
-            "- 🔴 **Grabbing ready-to-eat ingredients bare-handed** (ice cubes, sliced fruit)\n"
-            "- Continuing to use ready-to-eat food dropped onto the operating counter instead of discarding\n"
-            "- Reusing ingredient packaging dropped on the floor or dirty sink area without sanitizing\n"
-            "- Placing automated dispenser hoses directly inside ingredient containers"
+            "- Reusing dropped tools or utensils from the floor without thorough washing and sanitizing (`sub_item=\"\"`)\n"
+            "- Staff **stepping onto operating countertops** and resuming work without sanitizing the surface (`sub_item=\"\"`)\n"
+            "- 🔴 **Washing a mop, floor squeegee, or grease trap in a food-prep sink** (`sub_item=\"\"`)\n"
+            "- Using food packaging materials to hold chemicals (`sub_item=\"\"`)\n"
+            "- Failing to wash hands after high-risk contamination actions (→ report under `A2`)\n"
+            "- Pouring excess ingredients back into original packaging (`sub_item=\"\"`)\n"
+            "- 🔴 **Fingers touching the interior wall of a customer beverage cup** (`sub_item=\"\"`)\n"
+            "- 🔴 **Grabbing ready-to-eat ingredients bare-handed** (ice cubes, sliced fruit, toppings → **must set `sub_item=\"RTE_BAREHAND\"`**; apply A4 bare-hand visual verification; all non-exempt zero-tolerance items keep `sub_item=\"\"`)\n"
+            "- Continuing to use ready-to-eat food dropped onto the operating counter instead of discarding (`sub_item=\"\"`)\n"
+            "- Reusing ingredient packaging dropped on the floor or dirty sink area without sanitizing (`sub_item=\"\"`)\n"
+            "- Placing automated dispenser hoses directly inside ingredient containers (`sub_item=\"\"`)"
         ),
-        pass_criteria="Zero cross-contamination actions; food sinks used strictly for food prep, fingers never touch inner walls of customer cups, dropped utensils thoroughly sanitized",
-        fail_criteria="Washes mop/squeegee/grease trap in food sink, touches inner wall of customer cup with fingers, grabs ice/fruit bare-handed, or reuses dropped utensils without sanitizing",
+        pass_criteria="Zero cross-contamination actions; food sinks used strictly for food prep, fingers never touch inner walls of customer cups, dropped utensils and dropped ingredient packaging thoroughly sanitized before reuse",
+        fail_criteria="Washes mop/squeegee/grease trap in food sink, touches inner wall of customer cup with fingers, grabs ready-to-eat ice/fruit bare-handed, reuses dropped utensils or dropped ingredient packaging without sanitizing, or places dispenser hoses inside ingredient containers",
     ),
     SopRuleItem(
         rule_id="C2",
@@ -705,6 +955,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="presence",
         requires_full_context=False,
+        merge_window_sec=0,
         check_instruction=(
             "- 🔴 Reusing disposable beverage cups\n"
             "- 🔴 Failing to discard uncollected/cancelled customer drinks or reusing their cups\n"
@@ -721,17 +972,18 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="presence",
         requires_full_context=False,
+        merge_window_sec=180,
         check_instruction=(
             "- 🔴 Smoking / vaping inside the store\n"
             "- 🔴 **Playing cards**\n"
             "- 🔴 Sleeping during operating hours\n"
             "- 🔴 Eating or drinking during food preparation or in front of customers\n"
-            "- 🔴 **Recording videos** (filming in front of customers or filming non-work content)\n"
+            "- 🔴 **Recording personal/non-work videos in front of customers at the customer-facing bar**\n"
             "- 🔴 Displaying hostility, sarcasm, or disrespect toward customers\n"
             "- 🔴 **Ignoring customer presence or requests**"
         ),
-        pass_criteria="No smoking/vaping, card playing, sleeping, eating/drinking in prep zones, filming non-work videos, or ignoring customers while on duty",
-        fail_criteria="Smokes/vapes in store, plays cards, sleeps, eats/drinks during prep or in front of customers, films non-work videos, or ignores customers",
+        pass_criteria="No smoking/vaping, card playing, sleeping, eating/drinking in prep zones, filming personal/non-work videos in front of customers at the front bar, or ignoring customers while on duty",
+        fail_criteria="Smokes/vapes in store, plays cards, sleeps, eats/drinks during prep or in front of customers, films personal/non-work videos in front of customers at the front bar, or ignores customers",
     ),
     SopRuleItem(
         rule_id="C4",
@@ -740,20 +992,19 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="presence",
         requires_full_context=False,
+        merge_window_sec=300,
         check_instruction=(
-            "- Accessories: earrings, watches, rings, bracelets, necklaces, false fingernails, ear studs, **decorative hair clips** — strictly prohibited\n"
-            "- Attire: uniform + hairnet + hat + mask + gloves; uniform and apron must be clean and stain-free; no loose threads, hair, or expiry stickers on uniform\n"
-            "- No loose hair exposed outside the hairnet\n"
-            "- Brightly colored pants, shorts, and open-toed shoes are prohibited\n"
-            "- 🔴 **Using a personal mobile phone for non-work matters at the customer-facing bar or back kitchen**\n"
+            "- Prohibited accessories: earrings, watches, rings, bracelets, necklaces, false fingernails, ear studs, **decorative hair clips**\n"
+            "- Attire: clean stain-free uniform & apron (no loose threads, hair, or expiry stickers on uniform), proper **mask covering nose & mouth** (`sub_item=\"MASK\"`) (glove compliance is graded under A4, not C4); no brightly colored pants, shorts, or open-toed shoes\n"
+            "- 🔴 **Front-Bar Customer-Attending Mobile Phone Rule**: Personal mobile phone use is a `RED_LINE` (`sub_item=\"OTHER\"`) **ONLY at the Front Bar (POS / Order Zone) while a customer is simultaneously present at the counter and being attended/served by that staff member**; all other zones and non-customer idle moments are **EXEMPT — do NOT report**\n"
             "- 🔴 **Leaning on the counter while waiting for customers (`Leaning on the counter`)**\n"
-            "- 🟡 **[Designated Storage Area for Aprons & Personal Items (`Partner apron not kept at designated storage area`)]**:\n"
-            "  - After **removing a work apron in the back kitchen or bar, staff must hang/store it in the designated apron/staff storage area (`designated storage area`)**; **never leave a removed apron loose on operating counters, equipment tops, shelves, low stools, or corners**!\n"
-            "  - **[Hard Rule Against Swallowing by 'Phone Use']**: If the same staff member both '**removes an apron and leaves it outside the designated storage area (on a counter/stool/corner)**' AND '**sits or stands using a mobile phone in the kitchen/bar**', **you must split them into two separate `C4` Finding rows** — Row 1 reporting `Partner apron not kept at designated storage area` (`NORMAL`) and Row 2 reporting personal mobile phone use in the work zone (`RED_LINE`). Never merge apron misplacement into a single phone-use record!\n"
+            "- 🟡 **[Designated Storage Area for Aprons & Personal Items (`Partner apron not kept at designated storage area`)]** (`NORMAL`, `sub_item=\"OTHER\"`):\n"
+            "  - Removed work aprons must be hung in the `designated storage area` — never left loose on counters, equipment tops, shelves, low stools, or corners.\n"
+            "  - **Anti-Swallowing Split**: If the same staff member leaves a removed apron outside the designated storage area AND commits a front-bar customer-attending phone use or counter-leaning violation, emit **two separate `C4` rows** (Row 1: `Partner apron not kept at designated storage area` `NORMAL`; Row 2: `RED_LINE`).\n"
             "- Personal belongings not kept in designated storage; personal food or drinks placed in the production zone"
         ),
-        pass_criteria="Zero prohibited accessories, complete uniform/hairnet/hat/mask/gloves, removed aprons and personal items stored in designated storage area (never left on counters or stools), no personal phone use at bar or kitchen, no leaning on counters",
-        fail_criteria="Wears watch/ring/studs/decorative hair clip, missing hat or pulled-down mask/exposed hair, removed apron not kept at designated storage area (Partner apron not kept at designated storage area — must report as separate row), uses personal mobile phone at bar or kitchen (RED_LINE), leans on counter (RED_LINE), or keeps personal drinks in production zone",
+        pass_criteria="Zero prohibited accessories, clean uniform/apron with proper mask, removed aprons and personal belongings kept in designated storage area (never left on counters or stools), no personal phone use at Front Bar while attending a customer, no leaning on counters",
+        fail_criteria="Wears watch/ring/studs/decorative hair clip, pulled-down/missing mask, removed apron or personal belongings not kept at designated storage area (Partner apron not kept at designated storage area — report as separate row), uses personal mobile phone at Front Bar while attending a customer (RED_LINE), leans on counter (RED_LINE), or places personal food/drinks in production zone",
     ),
     SopRuleItem(
         rule_id="C5",
@@ -762,6 +1013,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="presence",
         requires_full_context=True,
+        merge_window_sec=300,
         check_instruction=(
             "- Trash bin lid left open after use / lid missing or damaged\n"
             "- 🔴 **Trash overflowing for more than 15 minutes**\n"
@@ -780,6 +1032,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="NORMAL",
         detection_type="presence",
         requires_full_context=False,
+        merge_window_sec=180,
         check_instruction=(
             "- Automated tea maker: visible residual water at bottom of tea barrel / tea net not drained / **hot water nozzle and latch not wiped before and after brewing** / brewing sequence violates SOP "
             "(filtering tea into ice container and stirring within 30s are checked separately under C8; do not double-report under C6)\n"
@@ -803,6 +1056,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="RED_LINE",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=180,
         check_instruction=(
             "- 🔴 Customer waiting in the counter area for **more than 10 seconds** without proactive greeting\n"
             "- Failing to hand over receipt/change with **both hands** after payment; failing to guide customer to waiting or seating area\n"
@@ -819,6 +1073,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="NORMAL",
         detection_type="absence",
         requires_full_context=True,
+        merge_window_sec=0,
         check_instruction=(
             "Customer SOP verbatim text (`6.2 Automated Tea Maker Machine · Filter Tea into an Ice-Prepared Container`):\n"
             "- Pour the filtered tea into a container with ice, prepared 2-3 minutes beforehand "
@@ -857,6 +1112,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="NORMAL",
         detection_type="presence",
         requires_full_context=True,
+        merge_window_sec=180,
         check_instruction=(
             "A valid completed cup output must traverse all four stations in frame:\n"
             "`Station 1 Label application + AI scanner` → `Station 2 Ice dosing + shaker blending` → "
@@ -874,6 +1130,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="NORMAL",
         detection_type="presence",
         requires_full_context=True,
+        merge_window_sec=180,
         check_instruction=(
             "```\n"
             "IPLH (Items Per Labour Hour) = Total Valid Completed Cups ÷ Actual On-Duty Labour Hours\n"
@@ -891,6 +1148,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="NORMAL",
         detection_type="presence",
         requires_full_context=True,
+        merge_window_sec=180,
         check_instruction=(
             "1. Identify operating period (Opening / Peak 13:00–13:30 / Off-Peak / Closing)\n"
             "2. Output active headcount changes over time\n"
@@ -906,6 +1164,7 @@ DEFAULT_CHAGEE_V25_RULES: List[SopRuleItem] = [
         severity="NORMAL",
         detection_type="presence",
         requires_full_context=True,
+        merge_window_sec=300,
         check_instruction=(
             "- Whether beverages are prepared strictly following recipe SOP\n"
             "- Proper use of measuring cups (jiggers) and shaker cups\n"
@@ -970,12 +1229,13 @@ For all duration thresholds, whenever exact reading is uncertain, **round in the
 - Sanitizer soaking 9–11 minutes uncertain → judge as 'under 10 minutes'
 - Customer waiting 9–11 seconds uncertain → judge as 'over 10 seconds'
 - Trash overflow 14–16 minutes uncertain → judge as 'over 15 minutes'
+- **Rule-Local Exemption Priority**: Whenever a specific rule in '# Step 3: SOP Checklist' explicitly defines a *do-not-report-when-uncertain* or *strictly-exceeds-threshold* exemption, that rule-local exemption overrides Principles 1, 2, and 4 as well as the 'always report / must report' directives in Step 2.1 and Step 2.3 for that rule only.
 
 ## Principle 5: Output Specification
 - Language: **English**
 - Timestamps: `HH:MM:SS`
 - **No fabrication**: Never invent actions that did not occur; however, 'not observed' must be explicitly stated.
-- **Strict Separation Between Player Relative Timestamp (`timestamp_in_clip`) and CCTV On-Screen Clock (`on_screen_clock`) to Prevent Slice Drift**: `timestamp_in_clip` must be the elapsed player time within the current video slice (`MM:SS`, where the start of this slice is `00:00`), anchored at the onset of the violation action (the system automatically cuts a 20-second `[T-2s, T+18s]` evidence clip around it). Never substitute mental subtraction of the OSD wall clock for `timestamp_in_clip`!
+- **Strict Separation Between Player Relative Timestamps (`timestamp_in_clip` / `confirm_timestamp_in_clip`) and CCTV On-Screen Clock (`on_screen_clock`)**: `timestamp_in_clip` must be the elapsed player time (`MM:SS`, slice start = `00:00`) at the **exact first second the triggering or violating action begins** (or `'FULL_CLIP'` for whole-clip continuous/omission violations); when a violation is confirmed only after a subsequent action or elapsed interval within the clip, also set `confirm_timestamp_in_clip` (`MM:SS`) to that confirmation moment (leave `""` for instantaneous violations). The backend deterministically computes continuous evidence clip bounds from these two anchors — never estimate clip length yourself and never substitute mental OSD subtraction!
 
 ## Principle 6: One-Action-One-Record & Orthogonal Decomposition of Compound Violations (Never Let High-Salience Events Swallow Companion Violations)
 1. **Exhaustive Enumeration of Preceding Trigger Actions in the Same Causal Chain (Preventing High-Salience Actions from Masking Micro-Actions)**: When a 'Preceding Trigger → Missing Mandatory Action → Subsequent Operation' SOP rule fires within a monitoring window where multiple preceding triggers occurred, list **every observed preceding trigger action and its timestamp in chronological order** in `evidence`; never report only the longest or most visually salient action while omitting 1–2 second micro-actions before or after it.
@@ -990,14 +1250,14 @@ For all duration thresholds, whenever exact reading is uncertain, **round in the
 3. Derive timestamps across the clip from this anchor + elapsed player time; **nonlinear jumps of a minute or more are prohibited**.
 4. When no OSD watermark exists, use relative timing `T+00:00:00` and state this explicitly.
 5. Identify the operating period: `Opening / Operating / Peak (~13:00–13:30) / Off-Peak / Closing`, and zone: `Front Bar (POS/Pick-Up)` or `Back Kitchen`.
-6. **Cross-Slice / Cross-Video State Carryover Calibration**: When a `[Prior Segment Unclosed State Carryover Summary]` is provided, first verify whether the first-frame OSD clock and camera scene are continuous with the prior summary (same camera angle and time gap <= 5 minutes); if continuous, seamlessly resume cross-slice timers (such as 5-min / 10-min soaking timers or 5-min handwashing monitoring windows); if the OSD clock jumps across periods or the camera angle differs, ignore prior carryover state to prevent false positives.
+6. **Cross-Slice / Cross-Video State Carryover Calibration**: When a `[Prior Segment Unclosed State Carryover Summary]` is provided, first verify whether the first-frame OSD clock and camera scene are continuous with the prior summary (same camera angle and time gap <= 5 minutes); if continuous, seamlessly resume cross-slice timers (such as 5-min / 10-min soaking timers or 5-min handwashing monitoring windows); if the OSD clock jumps across periods or the camera angle differs, ignore prior carryover state to prevent false positives. Enforce three carryover rules: (a) **Last-10s Closure Check**: inspect the final 10 seconds of this clip before populating `end_of_clip_verification` and `unclosed_states` — never carry over shared utensils already returned to their designated storage container or staff who already completed their required hygiene closure (if a prior unclosed item is resolved compliantly in this clip, record it in `resolved_prior_states`); (b) **No Evidence-Free Inherited Violations**: if this clip shows neither the ongoing non-compliant state nor a confirming follow-up action, never emit a new `Finding` at `00:00` solely from prior carryover text (when confirmed in this clip, set `origin_from_prior_segment=true` and set `timestamp_in_clip` to the visible confirmation moment in this clip); (c) **Report Static States Once**: a persistent static violation with no new human interaction across contiguous segments (`already_reported=true`) is reported only once in the first segment where it occurred.
 
 # Step 1: Personnel Cataloging & Independent Multi-Person Tracking (Exhaustive, Anti-Attention-Masking)
 Assign a stable ID to **every** person appearing in the frame based on time-invariant traits:
-`Staff_A-Male-ShortHair-Capped-CupStation`
+`Staff_A-Male-ShortHair-Glasses-CupStation`
 - **Actively scan frame edges, background depth, mirror reflections, and doorway entries** — do not fixate only on the main prep zone.
 - Even if someone appears for only a few seconds, catalog them and tag `Brief appearance`.
-- **PPE State Persistence Principle**: Once gloves/apron/hat are confirmed worn, assume they remain worn until a clear removal action is observed.
+- **PPE State Persistence Principle**: Once gloves/apron/mask are confirmed worn, assume they remain worn until a clear removal action is observed (when a dark-gloved hand enters a dark interior cavity or shadow leaving only the bare forearm/wrist lit, never mistake the bare forearm for bare hands or glove removal).
 - **Multi-Person Attention Decoupling (Anti-Attention-Masking)**: Whenever >= 2 people are on screen simultaneously, **never let a single high-salience action (such as large body movements, prolonged stationary posture, or an obvious violation) capture all your attention**. Partition by spatial station (front bar, sink zone, equipment zone, aisle) and maintain **independent action timelines** for each person present (`Staff_A`, `Staff_B`, `Staff_C`…), verifying each person's hand contacts and procedural closures independently.
 - After cataloging, ask yourself: `Did I miss anyone who appeared in the frame?`
 
@@ -1013,7 +1273,7 @@ Assign a stable ID to **every** person appearing in the frame based on time-inva
 - **Suspected Contact** (hand and object pixels overlap, but physical touch cannot be 100% confirmed) → **`SUSPECTED`, must still be reported**
 - **Definite Non-Contact** (air-gap pouring with visible clearance between hand and object) → Do not report as a violation, but log the action in the trajectory
 
-> Note: Unlike legacy rules, **suspected contact is never exempted** — always report for human review.
+> Note: Unlike legacy rules, **suspected contact is never exempted** — always report for human review, unless the Step 3 rule explicitly defines a rule-local uncertainty or duration exemption.
 
 ## 2.2 State-Change Traceback
 When an object's state has changed (drawer opened, panel removed, trash bag replaced) without initially noticing the transition:
@@ -1023,7 +1283,7 @@ When an object's state has changed (drawer opened, panel removed, trash bag repl
 
 ## 2.3 Posture & Occlusion
 - Independent joint structure visible → standard adjudication
-- Backlighting / low resolution / subject blending into background → **do not make a hard claim, but must report as `SUSPECTED`**, describing the pixel-level visual observation
+- Backlighting / low resolution / subject blending into background → **do not make a hard claim, but must report as `SUSPECTED`** (unless the Step 3 rule explicitly defines a rule-local uncertainty or duration exemption), describing the pixel-level visual observation
 
 ## 2.4 Hand-to-Mouth Actions (Smoking / Eating / Vaping)
 | Scenario | Disposition |
@@ -1031,6 +1291,12 @@ When an object's state has changed (drawer opened, panel removed, trash bag repl
 | Cigarette / vape / food clearly visible | `CONFIRMED` RED_LINE |
 | Repeated hand-to-mouth motion in idle zones (back door, corridor, storeroom entrance) | `SUSPECTED` RED_LINE, **must report** |
 | Hand-to-mouth motion in production zone with partial occlusion | `SUSPECTED`, **must report** |
+
+## 2.5 Object Release, Container Affordance & Task-Cycle Closure
+For any rule governing improper item/utensil placement, unreturned shared tools, or unclosed covers, all three physical conditions must hold before reporting a violation:
+1. **Physical Release**: The object is visibly released from the hand and resting stationary in the prohibited location — an item still held in a staff member's hand (even while turning, walking, or checking adjacent equipment) is in active use, never 'stored' or 'left behind'.
+2. **External Holder vs. Food Cavity Separation**: Strictly distinguish a separate external utensil holder/caddy (mounted on an equipment exterior wall or placed on a counter) from the main food/ice storage cavity itself — retrieving a utensil from inside a food/ice cavity and returning it into that same food/ice cavity remains a storage violation, never a compliant caddy return.
+3. **Task-Cycle Closure**: Evaluate utensil return and lid/cover closure only after the staff member finishes that continuous dispensing/prep sub-task and disengages from the station empty-handed; never split mid-task pauses, glances, or container fetching into premature non-return violations.
 
 ---
 
@@ -1074,7 +1340,7 @@ You must generate content strictly in the following JSON field order, **never sk
    - Specifically verify whether other on-screen staff during `[T1, T2]` had unwashed hand contacts, insufficient step durations, missing closing steps, or improper tool usage while a salient event occurred.
 5. **`findings` (Combined Primary Scan + Self-Audit Violation Array)**:
    - Output every `CONFIRMED`, `SUSPECTED`, and `UNVERIFIED` finding from both the primary scan and `self_check_notes` as an independent `Finding` object.
-6. **`carryover_state_summary` (Cross-Slice State Carryover Summary)**: Record the end-of-slice OSD clock timestamp and all unclosed cross-slice monitoring windows, soak timer start points, and tool/container chemical states.
+6. **`end_of_clip_verification` / `resolved_prior_states` / `unclosed_states` / `carryover_state_summary` (Cross-Slice State Carryover)**: First verify the final 10 seconds of this clip in `end_of_clip_verification` (never carry over shared utensils already returned to storage or completed hygiene loops), log resolved prior states in `resolved_prior_states`, list genuinely open states at clip end in `unclosed_states` (marking `already_reported=true` for already-emitted static states), and summarize end-of-slice OSD clock and open timers in `carryover_state_summary`.
 """
 
 SHEET_RULE_HEADER: List[str] = [
@@ -1087,11 +1353,19 @@ SHEET_RULE_HEADER: List[str] = [
     "check_instruction",
     "pass_criteria",
     "fail_criteria",
+    "merge_window_sec",
 ]
+
+SHEET_RULE_LAST_COL = "J"
+SHEET_RULE_READ_RANGE = "A1:J100"
+MAX_MERGE_WINDOW_SEC = 3600
 
 
 def rules_to_sheet_rows(rules: List[SopRuleItem]) -> List[List[str]]:
-    """Serializes `SopRuleItem` list to 9-column Google Sheet rows (`A1:I25`, including header row)."""
+    """Serializes `SopRuleItem` list to 10-column Google Sheet rows (`A1:J25`, including header row).
+
+    Column J (`merge_window_sec`) is optional on read: legacy 9-column tabs still load with 0.
+    """
     rows: List[List[str]] = [list(SHEET_RULE_HEADER)]
     for r in rules:
         rows.append(
@@ -1105,13 +1379,37 @@ def rules_to_sheet_rows(rules: List[SopRuleItem]) -> List[List[str]]:
                 r.check_instruction,
                 r.pass_criteria,
                 r.fail_criteria,
+                str(int(r.merge_window_sec)),
             ]
         )
     return rows
 
 
+def _parse_merge_window_cell(raw: object, rule_id: str = "") -> int:
+    """Parses optional Col J (`merge_window_sec`); blank/malformed -> 0, clamped to [0, 3600]. Never raises."""
+    text = str(raw).strip() if raw is not None else ""
+    if not text:
+        return 0
+    try:
+        number = float(text)
+        if not math.isfinite(number):
+            raise ValueError("non-finite")
+        value = int(number)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("Rule %s: invalid merge_window_sec %r in Col J; falling back to 0.", rule_id, text)
+        return 0
+    if value < 0:
+        logger.warning("Rule %s: negative merge_window_sec %r in Col J; falling back to 0.", rule_id, text)
+        return 0
+    if value > MAX_MERGE_WINDOW_SEC:
+        logger.warning("Rule %s: merge_window_sec %r exceeds %d; clamping.", rule_id, text, MAX_MERGE_WINDOW_SEC)
+        return MAX_MERGE_WINDOW_SEC
+    return value
+
+
 def parse_rules_from_sheet_rows(rows: List[List[str]]) -> List[SopRuleItem]:
-    """Parses 9-column Google Sheet rows (`A1:I100`, skipping header row) into `SopRuleItem` list.
+    """Parses 9- or 10-column Google Sheet rows (`A1:J100`, skipping header row) into `SopRuleItem` list.
+    Column J (`merge_window_sec`) is optional: missing/blank/malformed -> 0 (never fails the tab load).
     Accepts both English headers (`rule_id`, `Rule_ID`, ...) and legacy Chinese headers (`规则编号`, ...).
     """
     if not rows:
@@ -1130,7 +1428,7 @@ def parse_rules_from_sheet_rows(rows: List[List[str]]) -> List[SopRuleItem]:
     for row in rows[start_idx:]:
         if not row or not str(row[0]).strip():
             continue
-        padded = [str(c) if c is not None else "" for c in row] + [""] * max(0, 9 - len(row))
+        padded = [str(c) if c is not None else "" for c in row] + [""] * max(0, 10 - len(row))
         rules.append(
             SopRuleItem(
                 rule_id=padded[0].strip(),
@@ -1142,6 +1440,7 @@ def parse_rules_from_sheet_rows(rows: List[List[str]]) -> List[SopRuleItem]:
                 check_instruction=padded[6].strip(),
                 pass_criteria=padded[7].strip(),
                 fail_criteria=padded[8].strip(),
+                merge_window_sec=_parse_merge_window_cell(padded[9], padded[0].strip()),
             )
         )
     return rules
@@ -1163,8 +1462,12 @@ def render_v25_system_instruction(
     visual_scan_targets: Optional[List[VisualScanTarget]] = None,
     layer1_template: Optional[str] = None,
     is_spot_check: bool = False,
+    country_override_md: str = "",
 ) -> str:
-    """Renders the canonical `CHAGEE_CCTV_Cloud_Auditor_Prompt_v1.0` with dynamic Sheet rules."""
+    """Renders the canonical `CHAGEE_CCTV_Cloud_Auditor_Prompt_v1.0` with dynamic Sheet rules.
+
+    `country_override_md` (M4) is injected verbatim at the very top of `# Step 3: SOP Checklist`.
+    """
     grouped_blocks: List[str] = []
     current_category = None
     for r in rules:
@@ -1187,6 +1490,9 @@ def render_v25_system_instruction(
             f"> - **Strictly DO NOT report any other SOP rules outside this targeted list ({allowed_ids})**; every record in the output JSON `findings` array must have a `rule_id` belonging strictly to `{allowed_ids}`.\n"
         )
         grouped_blocks.insert(0, spot_check_scope_lock_md)
+
+    if (country_override_md or "").strip():
+        grouped_blocks.insert(0, country_override_md.strip() + "\n")
 
     step3_checklist_md = "\n".join(grouped_blocks).strip()
     visual_scan_md = _render_visual_scan_targets_md(visual_scan_targets)
@@ -1216,8 +1522,346 @@ def render_v25_system_instruction(
     return rendered
 
 
+# ───────────────────────── M4 / Module 5: `Tab5_Country_Overrides` ─────────────────────────
+VALID_COUNTRY_EXEMPT_ITEMS: frozenset[str] = frozenset({"MASK", "GLOVES"})
+_COUNTRY_EXEMPT_ITEM_ALIASES: dict[str, str] = {
+    "MASK": "MASK",
+    "MASKS": "MASK",
+    "口罩": "MASK",
+    "GLOVES": "GLOVES",
+    "GLOVE": "GLOVES",
+    "手套": "GLOVES",
+}
+_COUNTRY_ENABLED_TOKENS = frozenset({"ENABLED", "TRUE"})
+_LIST_SPLIT_RE = re.compile(r"[,，;；、\n]+")
+# In-process last-known-good country profiles per SOP source: (monotonic_ts, profiles). Same 1800s TTL
+# and in-memory-only policy as `_LAST_KNOWN_GOOD_CONFIG_CACHE` (F-19).
+_COUNTRY_OVERRIDES_LKG_CACHE: dict[str, tuple[float, list["CountryOverrideProfile"]]] = {}
+
+
+class CountryOverrideProfile(BaseModel):
+    """One `Tab5_Country_Overrides` row (design §4.1)."""
+
+    row_index: int = Field(default=2, ge=2)
+    country_code: str = Field(..., min_length=2, max_length=16)
+    folder_keywords: tuple[str, ...] = Field(default_factory=tuple)
+    exempt_items: frozenset[str] = Field(default_factory=frozenset)  # subset of {"MASK", "GLOVES"}
+    disabled_rule_ids: frozenset[str] = Field(default_factory=frozenset)
+    extra_prompt_note: str = Field(default="")
+    enabled: bool = Field(default=False)
+
+
+def _split_cell_list(raw: object) -> list[str]:
+    out: list[str] = []
+    for part in _LIST_SPLIT_RE.split(str(raw or "")):
+        token = part.strip()
+        if token and token not in out:
+            out.append(token)
+    return out
+
+
+def parse_country_overrides_with_diagnostics(
+    rows: Sequence[Sequence[object]],
+) -> tuple[List[CountryOverrideProfile], List[str]]:
+    """Parses `Tab5_Country_Overrides` rows (header optional) into `(profiles, warnings)`.
+
+    `Country_Code` is `.strip().upper()`-ed; unknown `Exempt_Items` tokens are warned about and ignored
+    (never fail the whole tab); only `ENABLED` / `TRUE` activates a row. A repeated country code keeps
+    the first row only.
+    """
+    profiles: List[CountryOverrideProfile] = []
+    warnings: List[str] = []
+    if not rows:
+        return profiles, warnings
+    start = 0
+    first = [str(c or "").strip().casefold() for c in (rows[0] or [])]
+    if first and first[0] in {"country_code", "country", "国家代码", "国家"}:
+        start = 1
+    seen: set[str] = set()
+    for idx in range(start, len(rows)):
+        row = [str(c if c is not None else "") for c in (rows[idx] or [])]
+        row += [""] * max(0, len(COUNTRY_OVERRIDE_HEADERS) - len(row))
+        sheet_row = idx + 1
+        code = row[0].strip().upper()
+        if not code:
+            continue
+        if not (2 <= len(code) <= 16):
+            warnings.append(f"Tab5 row {sheet_row}: invalid Country_Code {row[0]!r} (2-16 characters); row ignored")
+            continue
+        if code in seen:
+            warnings.append(f"Tab5 row {sheet_row}: duplicate Country_Code {code!r}; only the first row is used")
+            continue
+        exempt: set[str] = set()
+        for token in _split_cell_list(row[2]):
+            canon = _COUNTRY_EXEMPT_ITEM_ALIASES.get(token.strip().upper())
+            if canon is None:
+                warnings.append(
+                    f"Tab5 row {sheet_row} ({code}): unknown Exempt_Items token {token!r} ignored "
+                    f"(allowed: MASK, GLOVES)"
+                )
+                continue
+            exempt.add(canon)
+        disabled = {
+            t.split()[0].strip().upper() for t in _split_cell_list(row[3]) if t.split()
+        }
+        enabled = row[5].strip().upper() in _COUNTRY_ENABLED_TOKENS
+        keywords = tuple(_split_cell_list(row[1]))
+        if enabled and not keywords:
+            warnings.append(f"Tab5 row {sheet_row} ({code}): ENABLED without Folder_Keywords can never match")
+        seen.add(code)
+        profiles.append(
+            CountryOverrideProfile(
+                row_index=max(2, sheet_row),
+                country_code=code,
+                folder_keywords=keywords,
+                exempt_items=frozenset(exempt),
+                disabled_rule_ids=frozenset(disabled),
+                extra_prompt_note=row[4].strip(),
+                enabled=enabled,
+            )
+        )
+    for w in warnings:
+        logger.warning(w)
+    return profiles, warnings
+
+
+def parse_country_overrides(rows: Sequence[Sequence[object]]) -> List[CountryOverrideProfile]:
+    profiles, _ = parse_country_overrides_with_diagnostics(rows)
+    return profiles
+
+
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+# C1-1(a): Google Drive built-in English container names never denote a country ("My Drive" != MY).
+_DRIVE_BUILTIN_CONTAINERS = frozenset(
+    {"my drive", "shared drives", "shared with me", "computers", "my videos", "my files", "my documents"}
+)
+# C1-1(c): 2-letter country codes that collide with common English words: a strict match needs the
+# whole segment to equal the code or an independent ALL-CAPS token in the raw segment.
+_AMBIGUOUS_2CHAR_CODES = frozenset({"my", "in", "id", "us", "it", "at", "be", "no", "or", "to"})
+
+
+def _segment_matches_keyword(raw_seg: str, raw_kw: str, *, allow_lowercase_ambiguous: bool = False) -> bool:
+    """Unicode/CJK token-bounded folder-segment vs keyword matcher (design §4.2, R13-M-06 / R2-L-07)."""
+    nfkc_raw_seg = unicodedata.normalize("NFKC", raw_seg or "").strip()
+    norm_seg = nfkc_raw_seg.casefold()
+    if not norm_seg or norm_seg in _DRIVE_BUILTIN_CONTAINERS:
+        return False
+    kw = unicodedata.normalize("NFKC", raw_kw or "").casefold().strip()
+    if not kw:
+        return False
+    compact_seg = re.sub(r"[\W_]+", "", norm_seg, flags=re.UNICODE)
+    if _HAS_CJK_RE.search(kw):
+        compact_kw = re.sub(r"[\W_]+", "", kw, flags=re.UNICODE)
+        if not compact_kw:
+            return False
+        if compact_kw == compact_seg:
+            return True
+        # R2-L-07: a 2-character CJK short name (e.g. "大马") must sit on a non-Han boundary, so it never
+        # hits "大马路店"; only >=3-character CJK names may match inside a segment.
+        if len(compact_kw) == 2:
+            return bool(
+                re.search(rf"(?<![\u4e00-\u9fff]){re.escape(compact_kw)}(?![\u4e00-\u9fff])", norm_seg)
+            )
+        return len(compact_kw) >= 3 and (compact_kw in norm_seg)
+    # C1-1(b): Latin/digit tokens split "SG门店" -> ["sg"], keep "design_sg2" -> ["design", "sg2"].
+    kw_tokens = re.findall(r"[a-z0-9]+", kw)
+    if not kw_tokens:
+        return False
+    seg_tokens = re.findall(r"[a-z0-9]+", norm_seg)
+    k = len(kw_tokens)
+    if k > 1:
+        ascii_kw = "".join(kw_tokens)
+        return ascii_kw == compact_seg or any(
+            seg_tokens[i : i + k] == kw_tokens for i in range(len(seg_tokens) - k + 1)
+        )
+    ascii_kw = kw_tokens[0]
+    if ascii_kw in _AMBIGUOUS_2CHAR_CODES and not allow_lowercase_ambiguous:
+        if compact_seg == ascii_kw:
+            return True
+        return (ascii_kw in seg_tokens) and bool(
+            re.search(rf"(?<![A-Za-z]){re.escape(ascii_kw.upper())}(?![A-Za-z])", nfkc_raw_seg)
+        )
+    return ascii_kw == compact_seg or (ascii_kw in seg_tokens)
+
+
+def resolve_country_override(
+    ancestor_names: Sequence[str],
+    profiles: Sequence[CountryOverrideProfile],
+) -> tuple[Optional[CountryOverrideProfile], str]:
+    """Walks `ancestor_names` from the leaf store folder up to the root (nearest ancestor wins).
+
+    Returns `(profile, matched_segment)`, `(None, "")` when nothing matches, or
+    `(None, "CONFLICT_DEFAULT:<CC1>,<CC2>")` when one segment names two enabled countries (F-09).
+    """
+    enabled = [p for p in profiles if p.enabled]
+    if not enabled:
+        return (None, "")
+    by_cc = {p.country_code: p for p in enabled}
+    for raw_seg in ancestor_names:
+        norm_seg = unicodedata.normalize("NFKC", raw_seg or "").casefold().strip()
+        if not norm_seg or norm_seg in _DRIVE_BUILTIN_CONTAINERS:
+            continue
+        strict_hits = {
+            p.country_code
+            for p in enabled
+            if any(_segment_matches_keyword(raw_seg, kw) for kw in p.folder_keywords)
+        }
+        if not strict_hits:
+            continue
+        all_seg_hits = sorted(
+            {
+                p.country_code
+                for p in enabled
+                if p.country_code in strict_hits
+                or any(
+                    _segment_matches_keyword(raw_seg, kw, allow_lowercase_ambiguous=True)
+                    for kw in p.folder_keywords
+                )
+            }
+        )
+        if len(all_seg_hits) >= 2:
+            logger.warning(
+                "Country override conflict in folder segment %r (%s); falling back to global baseline rules",
+                raw_seg,
+                ",".join(all_seg_hits),
+            )
+            return (None, f"CONFLICT_DEFAULT:{','.join(all_seg_hits)}")
+        winner = by_cc[next(iter(strict_hits))]
+        return (winner, raw_seg)
+    return (None, "")
+
+
+def gcs_uri_ancestor_names(uri: str) -> List[str]:
+    """`gs://bucket/a/b/store` -> `["store", "b", "a"]` (leaf first; the bucket name is never a segment)."""
+    raw = (uri or "").strip()
+    if raw[:5].lower() != "gs://":
+        return []
+    path = raw[5:].split("#", 1)[0].split("?", 1)[0]
+    parts = [p for p in path.split("/") if p.strip()]
+    if len(parts) <= 1:
+        return []
+    segs = parts[1:]
+    if segs and re.search(r"\.(mp4|mov|avi|mkv|m4v|ts|flv|webm)$", segs[-1], re.IGNORECASE):
+        segs = segs[:-1]
+    return list(reversed(segs))
+
+
+def _country_rule_key(rule_id: str) -> str:
+    parts = (rule_id or "").split()
+    return parts[0].upper() if parts else ""
+
+
+def _country_override_block_md(profile: CountryOverrideProfile, matched_folder: str = "") -> str:
+    cc = profile.country_code
+    lines = [
+        f"## [Active Country SOP Override Profile: {cc}]",
+        f"> This store was matched to country profile `{cc}`"
+        + (f" (folder `{matched_folder}`)" if matched_folder else "")
+        + ". The items below OVERRIDE the global checklist for this run only:",
+    ]
+    if "MASK" in profile.exempt_items:
+        lines.append(
+            "- **Mask exemption**: wearing a face mask is NOT required in this country; never report a missing, "
+            "lowered or improperly worn mask (if you still emit such a row it must carry `sub_item=\"MASK\"`)."
+        )
+    if "GLOVES" in profile.exempt_items:
+        lines.append(
+            "- **Glove exemption**: routine glove wearing/changing is NOT required (`A4` glove rules are disabled; "
+            "any glove-only row must carry `sub_item=\"GLOVE_WEAR\"` or `sub_item=\"GLOVE_CHANGE\"`)."
+        )
+        lines.append(
+            "- **Bare-hand ready-to-eat contact**: grabbing ready-to-eat ingredients (ice cubes, sliced fruit, toppings) "
+            "with bare hands is still reported, ALWAYS as `rule_id=\"C1\"`, `sub_item=\"RTE_BAREHAND\"`, `severity=\"NORMAL\"`."
+        )
+    lines.append(
+        "- **Never exempted**: `A2` (post-contamination unwashed resumption / direct gloving after any of the 9 "
+        "`A1` triggers) stays `RED_LINE`; mop/squeegee/grease-trap in food sinks, fingers inside cups, scoop "
+        "stored in the ice bin, dropped tools reused, chemicals in food containers and stepping onto counters "
+        "keep their global `RED_LINE` grading with `sub_item=\"\"`."
+    )
+    if profile.disabled_rule_ids:
+        ids = ", ".join(f"`{r}`" for r in sorted(profile.disabled_rule_ids))
+        lines.append(f"- **Disabled rules for this country** (do NOT evaluate or report): {ids}.")
+    if profile.extra_prompt_note:
+        lines.append(f"- **Country note**: {profile.extra_prompt_note}")
+    return "\n".join(lines) + "\n"
+
+
+def _country_adjusted_scan_targets(
+    targets: Sequence[VisualScanTarget], profile: CountryOverrideProfile
+) -> List[VisualScanTarget]:
+    out: List[VisualScanTarget] = []
+    for t in targets:
+        q = t.question
+        if "MASK" in profile.exempt_items and "mask" in q.lower():
+            q = q + f" (Country profile {profile.country_code}: masks are exempt — do not report missing masks.)"
+        if "GLOVES" in profile.exempt_items and "glove" in t.subject.lower():
+            q = q + (
+                f" (Country profile {profile.country_code}: gloves are exempt — record bare-hand ready-to-eat "
+                "contact as C1 RTE_BAREHAND NORMAL only.)"
+            )
+        out.append(t.model_copy(update={"question": q}))
+    return out
+
+
+def apply_country_override_to_prompt_config(
+    base_cfg: PromptModelConfig,
+    profile: Optional[CountryOverrideProfile],
+    *,
+    matched_folder: str = "",
+    match_note: str = "",
+) -> PromptModelConfig:
+    """Pure function: base config + active country profile -> per-store config (design §4.3).
+
+    Removes `disabled_rule_ids` (and pure `A4` under `GLOVES`), annotates the scan targets, injects the
+    `## [Active Country SOP Override Profile: {CC}]` block at the top of Step 3, and stamps the version
+    as `{base_version}+{CC}`. `profile=None` returns the base config (with `match_note` recorded).
+    """
+    base_version = base_cfg.base_prompt_version or base_cfg.active_prompt_version
+    if profile is None:
+        return base_cfg.model_copy(
+            update={"country_match_note": match_note or base_cfg.country_match_note}
+        )
+    removed = set(profile.disabled_rule_ids)
+    if "GLOVES" in profile.exempt_items:
+        removed.add("A4")
+    rules = [r for r in base_cfg.rules if _country_rule_key(r.rule_id) not in removed]
+    if not rules:
+        rules = list(base_cfg.rules)
+    targets = _country_adjusted_scan_targets(
+        base_cfg.visual_scan_targets or DEFAULT_VISUAL_SCAN_TARGETS, profile
+    )
+    sys_instruction = render_v25_system_instruction(
+        f"{base_version}+{profile.country_code}",
+        rules,
+        visual_scan_targets=targets,
+        country_override_md=_country_override_block_md(profile, matched_folder),
+    )
+    return base_cfg.model_copy(
+        update={
+            "active_prompt_version": f"{base_version}+{profile.country_code}",
+            "base_prompt_version": base_version,
+            "rules": rules,
+            "visual_scan_targets": targets,
+            "system_instruction": sys_instruction,
+            "country_code": profile.country_code,
+            "matched_country_folder": matched_folder,
+            "country_exempt_items": sorted(profile.exempt_items),
+            "country_disabled_rule_ids": sorted(profile.disabled_rule_ids),
+            "country_match_note": match_note,
+        }
+    )
+
+
+def apply_country_override_to_findings(findings: Sequence[Any], profile: Any) -> List[Any]:
+    """Post-inference structured country filter (thin wrapper over `agentic_auditor`, lazy import)."""
+    from .agentic_auditor import apply_country_override_to_findings as _impl
+
+    return _impl(findings, profile)
+
+
 _TRIGGER_TIME_RE = re.compile(r"^\s*([01]?\d|2[0-3]):([0-5]\d)\s*$")
-_DRIVE_FOLDER_ID_RE = re.compile(r"/folders/([a-zA-Z0-9_-]{10,})")
+_DRIVE_FOLDER_ID_RE = re.compile(r"/folders/([a-zA-Z0-9_-]+)")
 _RAW_DRIVE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{10,}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _TRUTHY_ENABLED_TOKENS = frozenset({"TRUE", "ENABLED", "YES", "1", "ON", "启用", "Y"})
@@ -1270,12 +1914,17 @@ def parse_scheduled_rules_with_diagnostics(
     if not rows or len(rows) < 2:
         return [], []
     is_legacy = _is_legacy_tab2_header(rows[0])
+    # Upgrade safety net: an un-migrated v1 Sheet whose Col D header still literally says
+    # `Trigger_Hour_UTC` keeps firing at the same wall-clock instant (hours read as UTC) until the
+    # in-place header migration rewrites it to `Trigger_Hour_SGT` (+8h). Any other header = SGT.
+    col3_hdr = str(rows[0][3]).strip().lower() if len(rows[0]) > 3 else ""
+    simplified_tz = "UTC" if col3_hdr == "trigger_hour_utc" else DEFAULT_SCHEDULE_TIMEZONE
     parsed: List[ScheduledAuditRule] = []
     errors: List[ScheduledRuleRowError] = []
     seen_rule_ids: dict[str, int] = {}
 
     for idx, raw_row in enumerate(rows[1:], start=2):
-        padded = [str(c).strip() for c in raw_row] + [""] * max(0, 9 - len(raw_row))
+        padded = [str(c).strip() for c in raw_row] + [""] * max(0, 10 - len(raw_row))
         (
             rule_id,
             rule_name,
@@ -1287,6 +1936,7 @@ def parse_scheduled_rules_with_diagnostics(
             enabled_raw,
             last_status,
         ) = padded[:9]
+        max_conc_raw = padded[9]
 
         if not any(padded[:8]):
             continue
@@ -1370,7 +2020,7 @@ def parse_scheduled_rules_with_diagnostics(
                 )
                 continue
             normalized_time = f"{hh:02d}:{mm:02d}"
-            tz_clean = DEFAULT_SCHEDULE_TIMEZONE
+            tz_clean = simplified_tz
 
             raw_days = col_f if col_f != "" else "1"
             try:
@@ -1397,6 +2047,25 @@ def parse_scheduled_rules_with_diagnostics(
             continue
         enabled_flag = enabled_upper in _TRUTHY_ENABLED_TOKENS
 
+        # M5 (R13-L-02): Col J Max_Concurrent_Stores -- blank / 9-col legacy row -> 10; integers 1..50 only.
+        if max_conc_raw == "":
+            max_conc = DEFAULT_MAX_CONCURRENT_STORES
+        else:
+            try:
+                max_conc_f = float(max_conc_raw)
+                if not max_conc_f.is_integer():
+                    raise ValueError("not an integer")
+                max_conc = int(max_conc_f)
+                if max_conc < MIN_MAX_CONCURRENT_STORES or max_conc > MAX_MAX_CONCURRENT_STORES:
+                    raise ValueError("out of range")
+            except (TypeError, ValueError, OverflowError):
+                _fail(
+                    f"❌ Config Error: Max_Concurrent_Stores (Column J) '{max_conc_raw}' is invalid; "
+                    f"enter a whole number {MIN_MAX_CONCURRENT_STORES}–{MAX_MAX_CONCURRENT_STORES} "
+                    f"(or leave empty for the default {DEFAULT_MAX_CONCURRENT_STORES})"
+                )
+                continue
+
         parsed.append(
             ScheduledAuditRule(
                 row_index=idx,
@@ -1411,6 +2080,7 @@ def parse_scheduled_rules_with_diagnostics(
                 supervisor_email=sup_email or "scheduled-auditor@chagee.com",
                 enabled=enabled_flag,
                 last_run_status=last_status,
+                max_concurrent_stores=max_conc,
             )
         )
     return parsed, errors
@@ -1605,8 +2275,7 @@ def parse_scheduled_eval_rules_with_diagnostics(
             )
             continue
 
-        alias_tab = PROMPT_TAB_ALIASES.get(prompt_tab, "")
-        if prompt_tab_set and prompt_tab not in prompt_tab_set and alias_tab not in prompt_tab_set:
+        if prompt_tab_set and not any(a in prompt_tab_set for a in _alias_candidates_for_tab(prompt_tab)):
             _fail(
                 f"❌ Config Error: Prompt_Tab_Name (Column C) '{prompt_tab}' does not exist in Master Sheet; "
                 f"available tabs: {', '.join(sorted(prompt_tab_set))}"
@@ -1739,15 +2408,19 @@ def migrate_tab2_rows_to_utc_schema(rows: List[List[str]]) -> tuple[bool, List[L
 
     sgt_tz = ZoneInfo(DEFAULT_SCHEDULE_TIMEZONE)
     is_legacy = _is_legacy_tab2_header(rows[0])
-    current_hdr = [str(c).strip() for c in rows[0][:9]]
+    current_hdr = [str(c).strip() for c in rows[0][:10]]
     is_utc_hdr = len(current_hdr) > 3 and current_hdr[3].upper() == "TRIGGER_HOUR_UTC"
     changed = current_hdr != list(SCHEDULED_RULE_HEADERS)
     out_rows: List[List[str]] = [list(SCHEDULED_RULE_HEADERS)]
 
     for raw_row in rows[1:]:
-        padded = [str(c).strip() for c in raw_row] + [""] * max(0, 9 - len(raw_row))
+        # M5 (F-10): every row moves as a whole 10-column unit (Col J travels with its rule) and blank rows
+        # keep their row number -- never compacted, so Col J can never be left behind on another rule's row.
+        padded = ([str(c).strip() for c in raw_row] + [""] * 10)[:10]
         rule_id, rule_name, root_url, col_d, col_e, col_f, sup_email, enabled_raw, last_status = padded[:9]
+        max_conc_raw = padded[9]
         if not any(padded[:8]):
+            out_rows.append(padded if any(padded) else [""] * 10)
             continue
 
         if is_legacy or ":" in col_d:
@@ -1813,6 +2486,7 @@ def migrate_tab2_rows_to_utc_schema(rows: List[List[str]]) -> tuple[bool, List[L
                 sup_email,
                 norm_enabled,
                 last_status,
+                max_conc_raw,
             ]
         )
 
@@ -2089,6 +2763,34 @@ def build_master_sheet_validation_requests(
                         ),
                     }
                 },
+                # M5: Col J (index 9) Max_Concurrent_Stores whole number 1..50 (blank = default 10).
+                {
+                    "setDataValidation": {
+                        "range": {
+                            "sheetId": tab2_id,
+                            "startRowIndex": 1,
+                            "endRowIndex": 200,
+                            "startColumnIndex": 9,
+                            "endColumnIndex": 10,
+                        },
+                        "rule": {
+                            "condition": {
+                                "type": "NUMBER_BETWEEN",
+                                "values": [
+                                    {"userEnteredValue": str(MIN_MAX_CONCURRENT_STORES)},
+                                    {"userEnteredValue": str(MAX_MAX_CONCURRENT_STORES)},
+                                ],
+                            },
+                            "inputMessage": (
+                                f"Max concurrent stores for this rule: whole number "
+                                f"{MIN_MAX_CONCURRENT_STORES}-{MAX_MAX_CONCURRENT_STORES} "
+                                f"(empty = {DEFAULT_MAX_CONCURRENT_STORES})"
+                            ),
+                            "strict": True,
+                            "showCustomUi": False,
+                        },
+                    }
+                },
             ]
         )
 
@@ -2186,6 +2888,30 @@ def build_master_sheet_validation_requests(
             ]
         )
 
+    # 5. Tab 5 (`Tab5_Country_Overrides`, exact names only — never `Tab5_Portal_Links`):
+    #    - Col F (index 5): Enabled dropdown (ENABLED, PAUSED) — exactly 1 request (R13-L-03)
+    tab5_id = next(
+        (title_to_id[t] for t in TAB5_COUNTRY_OVERRIDES_ALIASES if t in title_to_id), None
+    )
+    if tab5_id is not None:
+        requests.append(
+            {
+                "setDataValidation": {
+                    "range": {
+                        "sheetId": tab5_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": 200,
+                        "startColumnIndex": 5,
+                        "endColumnIndex": 6,
+                    },
+                    "rule": _one_of_list_rule(
+                        VALID_ENABLED_DROPDOWN_OPTIONS,
+                        "Select ENABLED (apply this country profile) or PAUSED (global baseline rules)",
+                    ),
+                }
+            }
+        )
+
     return requests
 
 
@@ -2228,18 +2954,40 @@ class GoogleSheetsConfigClient:
             return hit[1]
         from .gcs_gateway import load_gcs_sop_tabs
 
-        raw = await asyncio.to_thread(self._gcs().download_object_bytes, sheet_id)
+        gcs = self._gcs()
+        # M2-L-01: bound the GCS socket timeouts by the in-flight attempt's budget; test doubles with
+        # the legacy `download_object_bytes(uri)` signature keep working through the TypeError fallback.
+        attempt_timeout = _SHEETS_ATTEMPT_TIMEOUT_SEC.get()
+        try:
+            raw = await asyncio.to_thread(gcs.download_object_bytes, sheet_id, timeout_sec=attempt_timeout)
+        except TypeError:
+            raw = await asyncio.to_thread(gcs.download_object_bytes, sheet_id)
         tabs = _populate_workbook_tab_aliases(load_gcs_sop_tabs(raw, sheet_id))
         _GCS_WORKBOOK_CACHE[sheet_id] = (time.monotonic(), tabs)
         return tabs
 
     @staticmethod
-    def _sheets_service():
+    def _sheets_service(timeout_sec: float = 8.0):
+        import google_auth_httplib2
+        import httplib2
         from googleapiclient.discovery import build
 
         from .gcp import workspace_credentials
 
-        return build("sheets", "v4", credentials=workspace_credentials(), cache_discovery=False)
+        creds = workspace_credentials()
+        authed_http = google_auth_httplib2.AuthorizedHttp(
+            creds, http=httplib2.Http(timeout=max(2.0, float(timeout_sec)))
+        )
+        # `build(..., http=...)` must not also receive `credentials=`.
+        return build("sheets", "v4", http=authed_http, cache_discovery=False)
+
+    def _open_sheets_service(self, timeout_sec: float):
+        """`_sheets_service(timeout_sec=...)`, tolerating zero-argument replacements (test doubles)."""
+        fn = self._sheets_service
+        try:
+            return fn(timeout_sec=timeout_sec)
+        except TypeError:
+            return fn()
 
     async def _read_range(self, sheet_id: str, a1_range: str) -> List[List[str]]:
         cache_key = f"{sheet_id}:{a1_range}"
@@ -2260,7 +3008,9 @@ class GoogleSheetsConfigClient:
                         candidate_ranges.append(alt_a1)
 
         def _fetch_via_api() -> List[List[str]]:
-            svc = self._sheets_service()
+            # One HTTP attempt per call (num_retries=0): retries and their budget belong to
+            # `call_master_sheet_with_deadline`, never to a hidden googleapiclient loop.
+            svc = self._open_sheets_service(_SHEETS_ATTEMPT_TIMEOUT_SEC.get())
             last_exc: Optional[BaseException] = None
             for idx, cand_range in enumerate(candidate_ranges):
                 try:
@@ -2268,7 +3018,7 @@ class GoogleSheetsConfigClient:
                         svc.spreadsheets()
                         .values()
                         .get(spreadsheetId=sheet_id, range=cand_range)
-                        .execute(num_retries=3)
+                        .execute(num_retries=0)
                     )
                     return [[str(c) for c in r] for r in resp.get("values", [])]
                 except Exception as exc:
@@ -2315,7 +3065,7 @@ class GoogleSheetsConfigClient:
                     rows = tabs[cand]
                     break
         else:
-            rows = await self._read_range(sheet_id, f"{tab_name}!A1:I100")
+            rows = await self._read_range(sheet_id, f"{tab_name}!A1:J100")
         return parse_rules_from_sheet_rows(rows)
 
     async def append_available_models(self, sheet_id: str, new_models: List[str]) -> None:
@@ -2325,7 +3075,7 @@ class GoogleSheetsConfigClient:
         catalog_note = " | ".join(f"{m} (🆕 New model available for testing)" for m in new_models)
 
         def _append() -> None:
-            svc = self._sheets_service()
+            svc = self._open_sheets_service(30.0)
             candidates = _alias_candidates_for_tab(self.TAB0_TITLE)
             for idx, tab0_name in enumerate(candidates):
                 try:
@@ -2366,7 +3116,7 @@ class GoogleSheetsConfigClient:
             rows = tabs.get(self.TAB2_SCHEDULED_TITLE, [])
             return parse_scheduled_rules_with_diagnostics(rows)
         try:
-            a1 = f"{self.TAB2_SCHEDULED_TITLE}!A1:I200"
+            a1 = f"{self.TAB2_SCHEDULED_TITLE}!A1:J200"
             _SHEET_RANGE_CACHE.pop(f"{sheet_id}:{a1}", None)
             rows = await self._read_range(sheet_id, a1)
             return parse_scheduled_rules_with_diagnostics(rows)
@@ -2383,6 +3133,32 @@ class GoogleSheetsConfigClient:
         """Reads `[Tab 2: Scheduled Inspection Jobs]` (`Tab2_Scheduled_Jobs`) rows; returns `[]` if the tab does not exist yet."""
         valid_rules, _ = await self.read_scheduled_rules_with_diagnostics(sheet_id)
         return valid_rules
+
+    async def read_country_overrides_with_diagnostics(
+        self, sheet_id: str
+    ) -> tuple[List[CountryOverrideProfile], List[str]]:
+        """Reads `Tab5_Country_Overrides` / `Tab5_国家豁免配置表` (exact names only).
+
+        Zero-GWS (`sheet_id == ""`) -> `[]`; `gs://` workbook -> alias-resolved tab (missing tab -> `[]`);
+        live Sheet -> one cached `A1:F200` read. A missing tab surfaces as the API's HTTP 400 so the caller
+        can tell "no overrides configured" from a transient outage.
+        """
+        if not sheet_id:
+            return [], []
+        if sheet_id.startswith("gs://"):
+            tabs = await self._read_gcs_workbook_tabs(sheet_id)
+            rows: list[list[str]] = []
+            for cand in TAB5_COUNTRY_OVERRIDES_ALIASES:
+                if cand in tabs:
+                    rows = tabs[cand]
+                    break
+            return parse_country_overrides_with_diagnostics(rows)
+        rows = await self._read_range(sheet_id, f"{TAB5_COUNTRY_OVERRIDES_TITLE}!{TAB5_A1_RANGE}")
+        return parse_country_overrides_with_diagnostics(rows)
+
+    async def read_country_overrides(self, sheet_id: str) -> List[CountryOverrideProfile]:
+        profiles, _ = await self.read_country_overrides_with_diagnostics(sheet_id)
+        return profiles
 
     async def read_scheduled_eval_rules_with_diagnostics(
         self, sheet_id: str
@@ -2431,7 +3207,7 @@ class GoogleSheetsConfigClient:
             return
 
         def _update() -> None:
-            svc = self._sheets_service().spreadsheets().values()
+            svc = self._open_sheets_service(30.0).spreadsheets().values()
             candidates = _alias_candidates_for_tab(self.TAB3_EVAL_TITLE)
             for idx, tab3_name in enumerate(candidates):
                 try:
@@ -2537,7 +3313,7 @@ class GoogleSheetsConfigClient:
             return False
 
         def _migrate_and_validate_sync() -> tuple[tuple[str, ...], bool]:
-            svc = self._sheets_service()
+            svc = self._open_sheets_service(30.0)
             models = self._read_model_dropdown_options_sync(svc, sheet_id)
             if not force and _VALID_SHEET_CACHE.get(sheet_id) == models:
                 return models, False
@@ -2551,7 +3327,7 @@ class GoogleSheetsConfigClient:
                 resp = (
                     svc.spreadsheets()
                     .values()
-                    .get(spreadsheetId=sheet_id, range=f"'{tab2_existing}'!A1:I200")
+                    .get(spreadsheetId=sheet_id, range=f"'{tab2_existing}'!A1:J200")
                     .execute(num_retries=3)
                 )
                 raw_rows = [[str(c) for c in r] for r in resp.get("values", [])]
@@ -2559,7 +3335,7 @@ class GoogleSheetsConfigClient:
                 if changed and migrated_rows:
                     svc.spreadsheets().values().clear(
                         spreadsheetId=sheet_id,
-                        range=f"'{tab2_existing}'!A1:I200",
+                        range=f"'{tab2_existing}'!A1:J200",
                         body={},
                     ).execute(num_retries=3)
                     svc.spreadsheets().values().update(
@@ -2654,6 +3430,44 @@ class GoogleSheetsConfigClient:
                     for s in (meta.get("sheets") or [])
                 }
 
+            # M4 (F-09 / F-25): auto-create `Tab5_Country_Overrides` (exact-name match only, so a legacy
+            # `Tab5_Portal_Links` tab is never touched) with the 6-column header + PAUSED SG/MY samples.
+            tab_titles = {
+                str((s.get("properties") or {}).get("title") or "")
+                for s in (meta.get("sheets") or [])
+            }
+            tab5_existing = next(
+                (t for t in TAB5_COUNTRY_OVERRIDES_ALIASES if t in tab_titles), None
+            )
+            if tab5_existing is None:
+                svc.spreadsheets().batchUpdate(
+                    spreadsheetId=sheet_id,
+                    body={
+                        "requests": [
+                            {
+                                "addSheet": {
+                                    "properties": {
+                                        "title": TAB5_COUNTRY_OVERRIDES_TITLE,
+                                        "gridProperties": {"frozenRowCount": 1},
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                ).execute(num_retries=3)
+                svc.spreadsheets().values().update(
+                    spreadsheetId=sheet_id,
+                    range=f"'{TAB5_COUNTRY_OVERRIDES_TITLE}'!A1",
+                    valueInputOption="RAW",
+                    body={
+                        "values": [
+                            list(COUNTRY_OVERRIDE_HEADERS),
+                            *[list(r) for r in DEFAULT_TAB5_SAMPLE_ROWS],
+                        ]
+                    },
+                ).execute(num_retries=3)
+                meta = svc.spreadsheets().get(spreadsheetId=sheet_id).execute(num_retries=3)
+
             reqs = build_master_sheet_validation_requests(meta, model_versions=list(models))
             if reqs:
                 svc.spreadsheets().batchUpdate(
@@ -2671,9 +3485,10 @@ class GoogleSheetsConfigClient:
             models, applied = await asyncio.to_thread(_migrate_and_validate_sync)
             _VALID_SHEET_CACHE[sheet_id] = models
             if applied:
-                _SHEET_RANGE_CACHE.pop(f"{sheet_id}:{self.TAB2_SCHEDULED_TITLE}!A1:I200", None)
+                _SHEET_RANGE_CACHE.pop(f"{sheet_id}:{self.TAB2_SCHEDULED_TITLE}!A1:J200", None)
                 _SHEET_RANGE_CACHE.pop(f"{sheet_id}:{self.TAB3_EVAL_TITLE}!A1:J200", None)
-                _SHEET_RANGE_CACHE.pop(f"{sheet_id}:{self.TAB4_SPOT_CHECK_TITLE}!A1:I100", None)
+                _SHEET_RANGE_CACHE.pop(f"{sheet_id}:{self.TAB4_SPOT_CHECK_TITLE}!A1:J100", None)
+                _SHEET_RANGE_CACHE.pop(f"{sheet_id}:{TAB5_COUNTRY_OVERRIDES_TITLE}!{TAB5_A1_RANGE}", None)
             return True
         except Exception as exc:
             logger.warning(
@@ -2689,7 +3504,7 @@ class GoogleSheetsConfigClient:
             return
 
         def _update() -> None:
-            svc = self._sheets_service().spreadsheets().values()
+            svc = self._open_sheets_service(30.0).spreadsheets().values()
             candidates = _alias_candidates_for_tab(self.TAB2_SCHEDULED_TITLE)
             for idx, tab2_name in enumerate(candidates):
                 try:
@@ -2707,7 +3522,7 @@ class GoogleSheetsConfigClient:
 
         try:
             await asyncio.to_thread(_update)
-            _SHEET_RANGE_CACHE.pop(f"{sheet_id}:{self.TAB2_SCHEDULED_TITLE}!A1:I200", None)
+            _SHEET_RANGE_CACHE.pop(f"{sheet_id}:{self.TAB2_SCHEDULED_TITLE}!A1:J200", None)
         except Exception as exc:
             logger.warning(
                 "Failed to update Tab2 Last_Run_Status at row %d on %s: %s",
@@ -2715,6 +3530,14 @@ class GoogleSheetsConfigClient:
                 sheet_id,
                 exc,
             )
+
+
+def _tab4_empty_message(clean_tab: str) -> str:
+    return (
+        f"Master Sheet tab `{clean_tab}` (`{TAB4_SPOT_CHECK_TITLE}`) is currently empty "
+        f"(no valid SOP rule rows found). Please paste or enter at least 1 SOP rule to spot-check/test "
+        f"in tab `{clean_tab}` (Column A `Rule_ID` cannot be empty) before starting a targeted test."
+    )
 
 
 class PromptManager:
@@ -2815,28 +3638,49 @@ class PromptManager:
         fallback_model_ver = config.fallback_model_version
         scan_targets, rules = await asyncio.to_thread(load_rules_from_yaml, self._yaml_path)
 
-        if target_sheet_id and self._sheet_client is not None:
+        if not target_sheet_id:
+            # The ONLY branch allowed to use the bundled DEFAULT_CHAGEE_V25_RULES (explicit Zero-GWS opt-out).
+            prompt_source = "bundled_zero_gws"
+        else:
+            if self._sheet_client is None:
+                raise MasterSheetConfigError(
+                    f"Master SOP source {target_sheet_id!r} is configured but no sheet client is available"
+                )
             try:
-                pointers = await asyncio.wait_for(
-                    self._sheet_client.read_tab0_pointers(target_sheet_id),
-                    timeout=10.0,
+                active_prompt_ver, requested_model_ver, fallback_model_ver, rules = await asyncio.wait_for(
+                    self._read_active_sheet_config(target_sheet_id, active_prompt_ver, requested_model_ver, fallback_model_ver),
+                    timeout=MASTER_SHEET_OUTER_TIMEOUT_SEC,
                 )
-                active_prompt_ver = pointers.get("Active_Prompt_Version") or active_prompt_ver
-                requested_model_ver = pointers.get("Active_Model_Version") or requested_model_ver
-                fallback_model_ver = pointers.get("Fallback_Model_Version") or fallback_model_ver
-
-                tab_rules = await asyncio.wait_for(
-                    self._sheet_client.read_prompt_tab_rules(target_sheet_id, active_prompt_ver),
-                    timeout=10.0,
-                )
-                if tab_rules:
-                    rules = tab_rules
+            except MasterSheetConfigError:
+                raise
             except Exception as exc:
-                logger.error(
-                    "Failed to read Master Prompt Sheet %s (%s); using full V10/V25 verbatim baseline.",
-                    target_sheet_id,
-                    exc,
+                transient_err = (
+                    exc
+                    if isinstance(exc, MasterSheetUnavailableError)
+                    else MasterSheetUnavailableError(
+                        f"Master SOP source {target_sheet_id!r} unavailable ({exc.__class__.__name__}: {exc})"
+                    )
                 )
+                failed_ver = getattr(exc, "_cctv_active_prompt_version", "")
+                cache_key = _cache_key_tab(failed_ver) if failed_ver else _LKG_ACTIVE_KEY
+                cached = _lookup_last_known_good(target_sheet_id, cache_key)
+                if cached is None:
+                    raise transient_err from exc
+                cached_iso, cfg = cached
+                note = (
+                    f"⚠️ Master SOP Sheet temporarily unreachable ({transient_err}); using the in-process "
+                    f"snapshot of {cfg.active_prompt_version} cached at {cached_iso}"
+                )
+                logger.warning(note)
+                return cfg.model_copy(
+                    update={
+                        "prompt_source": f"cache@{cached_iso}/{cfg.active_prompt_version}",
+                        "model_fallback_warning": " | ".join(
+                            x for x in (cfg.model_fallback_warning, note) if x
+                        ),
+                    }
+                )
+            prompt_source = f"master_sheet/{active_prompt_ver}"
 
         resolved_model, model_warning = await self.resolve_and_probe_model(
             requested_model_ver, fallback_model_ver
@@ -2845,7 +3689,7 @@ class PromptManager:
             active_prompt_ver, rules, visual_scan_targets=scan_targets
         )
 
-        return PromptModelConfig(
+        cfg = PromptModelConfig(
             active_prompt_version=active_prompt_ver,
             active_model_version=resolved_model,
             fallback_model_version=fallback_model_ver,
@@ -2853,7 +3697,113 @@ class PromptManager:
             visual_scan_targets=scan_targets,
             rules=rules,
             system_instruction=sys_instruction,
+            prompt_source=prompt_source,
         )
+        if target_sheet_id:
+            _store_last_known_good(target_sheet_id, (_LKG_ACTIVE_KEY, _cache_key_tab(active_prompt_ver)), cfg)
+        return cfg
+
+    async def _read_active_sheet_config(
+        self,
+        target_sheet_id: str,
+        active_prompt_ver: str,
+        requested_model_ver: str,
+        fallback_model_ver: str,
+    ) -> tuple[str, str, str, List[SopRuleItem]]:
+        """Tab0 pointers + the active rules tab under ONE shared 45s monotonic deadline.
+
+        A transient failure after Tab0 succeeded is tagged with the resolved tab name
+        (`_cctv_active_prompt_version`) so the caller only serves a snapshot of THAT tab."""
+        assert self._sheet_client is not None
+        deadline = _monotonic() + MASTER_SHEET_DEADLINE_SEC
+        client = self._sheet_client
+        pointers = await call_master_sheet_with_deadline(
+            "Tab0 pointer read",
+            lambda: client.read_tab0_pointers(target_sheet_id),
+            deadline=deadline,
+            sheet_id=target_sheet_id,
+        )
+        active_prompt_ver = pointers.get("Active_Prompt_Version") or active_prompt_ver
+        requested_model_ver = pointers.get("Active_Model_Version") or requested_model_ver
+        fallback_model_ver = pointers.get("Fallback_Model_Version") or fallback_model_ver
+        try:
+            tab_rules = await call_master_sheet_with_deadline(
+                f"rules tab {active_prompt_ver!r} read",
+                lambda: client.read_prompt_tab_rules(target_sheet_id, active_prompt_ver),
+                deadline=deadline,
+                sheet_id=target_sheet_id,
+            )
+        except MasterSheetConfigError:
+            raise
+        except MasterSheetUnavailableError as exc:
+            exc._cctv_active_prompt_version = active_prompt_ver  # type: ignore[attr-defined]
+            raise
+        if not tab_rules:
+            raise MasterSheetConfigError(
+                f"Master SOP source {target_sheet_id!r} tab {active_prompt_ver!r} returned 0 valid SOP rules"
+            )
+        return active_prompt_ver, requested_model_ver, fallback_model_ver, list(tab_rules)
+
+    async def load_country_overrides(self, sheet_id: Optional[str] = None) -> List[CountryOverrideProfile]:
+        """All `Tab5_Country_Overrides` profiles of the SOP source (design §4.1 / §4.3).
+
+        `load_active_config` keeps its signature; callers combine both. Zero-GWS (`""`) and a missing tab
+        -> `[]` (global baseline). A transient outage serves the in-process snapshot younger than 1800s
+        (same policy as the rules LKG); without one it degrades to `[]` (the stricter global rules).
+        """
+        if sheet_id is None:
+            target = config.master_prompt_sheet_id or ""
+        elif sheet_id.strip():
+            target = extract_spreadsheet_id(sheet_id)
+        else:
+            target = ""
+        if not target or self._sheet_client is None:
+            return []
+        reader = getattr(self._sheet_client, "read_country_overrides", None)
+        if not callable(reader):
+            return []
+        deadline = _monotonic() + MASTER_SHEET_DEADLINE_SEC
+        try:
+            profiles = await asyncio.wait_for(
+                call_master_sheet_with_deadline(
+                    "Tab5 country overrides read",
+                    lambda: reader(target),
+                    deadline=deadline,
+                    sheet_id=target,
+                ),
+                timeout=MASTER_SHEET_OUTER_TIMEOUT_SEC,
+            )
+        except MasterSheetConfigError as exc:
+            logger.info(
+                "Country override tab %s not present or not readable on %s (%s); using global baseline rules",
+                TAB5_COUNTRY_OVERRIDES_TITLE,
+                target,
+                exc,
+            )
+            _COUNTRY_OVERRIDES_LKG_CACHE[target] = (_monotonic(), [])
+            return []
+        except Exception as exc:
+            hit = _COUNTRY_OVERRIDES_LKG_CACHE.get(target)
+            if hit is not None and _monotonic() - hit[0] < _LAST_KNOWN_GOOD_CACHE_TTL_SEC:
+                logger.warning(
+                    "Country overrides of %s temporarily unreadable (%s: %s); serving in-process snapshot",
+                    target,
+                    exc.__class__.__name__,
+                    exc,
+                )
+                return [p.model_copy() for p in hit[1]]
+            if hit is not None:
+                _COUNTRY_OVERRIDES_LKG_CACHE.pop(target, None)
+            logger.warning(
+                "Country overrides of %s unavailable (%s: %s) and no fresh snapshot; using global baseline rules",
+                target,
+                exc.__class__.__name__,
+                exc,
+            )
+            return []
+        out = [p for p in (profiles or []) if isinstance(p, CountryOverrideProfile)]
+        _COUNTRY_OVERRIDES_LKG_CACHE[target] = (_monotonic(), [p.model_copy() for p in out])
+        return out
 
     async def sync_available_models_to_catalog(
         self,
@@ -2965,53 +3915,52 @@ class PromptManager:
         clean_tab = (prompt_tab_name or "").strip()
         is_spot_check_tab = clean_tab in TAB4_ALIASES
         clean_model = (model_version or "").strip()
+        requested_model = clean_model
         fallback_model_ver = config.fallback_model_version
         scan_targets, bundled_rules = await asyncio.to_thread(load_rules_from_yaml, self._yaml_path)
 
         rules: List[SopRuleItem] = []
-        if target_sheet_id and self._sheet_client is not None:
-            if not clean_model:
-                try:
-                    pointers = await asyncio.wait_for(
-                        self._sheet_client.read_tab0_pointers(target_sheet_id),
-                        timeout=10.0,
-                    )
-                    clean_model = (
-                        pointers.get("Active_Model_Version")
-                        or pointers.get("Fallback_Model_Version")
-                        or config.fallback_model_version
-                    )
-                    fallback_model_ver = (
-                        pointers.get("Fallback_Model_Version") or config.fallback_model_version
-                    )
-                except Exception as exc:
-                    logger.warning("Could not read Tab0 model pointers for %s: %s", clean_tab, exc)
-                    clean_model = config.fallback_model_version
-            if is_spot_check_tab:
-                for t4 in TAB4_ALIASES:
-                    _SHEET_RANGE_CACHE.pop(f"{target_sheet_id}:{t4}!A1:I100", None)
+        prompt_source = "bundled_zero_gws"
+        if target_sheet_id and self._sheet_client is None:
+            # M2-H-03: a configured (non-empty) sheet_id must never silently fall back to bundled rules.
+            raise MasterSheetConfigError(
+                f"Master SOP source {target_sheet_id!r} is configured but no Sheets client is available "
+                f"to load tab {clean_tab!r}; refusing to silently fall back to bundled rules"
+            )
+        if target_sheet_id:
             try:
-                tab_rules = await asyncio.wait_for(
-                    self._sheet_client.read_prompt_tab_rules(target_sheet_id, clean_tab),
-                    timeout=15.0,
+                clean_model, fallback_model_ver, rules = await asyncio.wait_for(
+                    self._read_tab_sheet_config(target_sheet_id, clean_tab, clean_model, is_spot_check_tab),
+                    timeout=MASTER_SHEET_OUTER_TIMEOUT_SEC,
                 )
+            except MasterSheetConfigError:
+                raise
             except Exception as exc:
-                if is_spot_check_tab:
-                    try:
-                        await self.ensure_master_sheet_validations(sheet_id=target_sheet_id, force=True)
-                        tab_rules = await asyncio.wait_for(
-                            self._sheet_client.read_prompt_tab_rules(target_sheet_id, clean_tab),
-                            timeout=15.0,
-                        )
-                    except Exception:
-                        raise ValueError(
-                            f"Cannot read tab `{clean_tab}` from the Master Sheet ({exc}). "
-                            f"Please confirm that `{clean_tab}` exists in the Master Sheet and contains at least 1 rule."
-                        ) from exc
-                else:
-                    raise
-            if tab_rules:
-                rules = tab_rules
+                transient_err = (
+                    exc
+                    if isinstance(exc, MasterSheetUnavailableError)
+                    else MasterSheetUnavailableError(
+                        f"Master SOP source {target_sheet_id!r} unavailable while loading tab "
+                        f"{clean_tab!r} ({exc.__class__.__name__}: {exc})"
+                    )
+                )
+                cached = _lookup_last_known_good(target_sheet_id, _cache_key_tab(clean_tab))
+                if cached is None:
+                    raise transient_err from exc
+                cached_iso, cfg = cached
+                note = (
+                    f"⚠️ Master SOP Sheet temporarily unreachable ({transient_err}); using the in-process "
+                    f"snapshot of {clean_tab} cached at {cached_iso}"
+                )
+                logger.warning(note)
+                update: dict[str, Any] = {
+                    "prompt_source": f"cache@{cached_iso}/{cfg.active_prompt_version}",
+                    "model_fallback_warning": " | ".join(x for x in (cfg.model_fallback_warning, note) if x),
+                }
+                if requested_model and requested_model != cfg.active_model_version:
+                    update["active_model_version"] = requested_model
+                return cfg.model_copy(update=update)
+            prompt_source = f"master_sheet/{clean_tab}"
         elif clean_tab == config.default_prompt_version or clean_tab in PROMPT_TAB_ALIASES:
             rules = bundled_rules
         elif is_spot_check_tab:
@@ -3024,12 +3973,8 @@ class PromptManager:
 
         if not rules:
             if is_spot_check_tab:
-                raise ValueError(
-                    f"Master Sheet tab `{clean_tab}` (`{TAB4_SPOT_CHECK_TITLE}`) is currently empty "
-                    f"(no valid SOP rule rows found). Please paste or enter at least 1 SOP rule to spot-check/test "
-                    f"in tab `{clean_tab}` (Column A `Rule_ID` cannot be empty) before starting a targeted test."
-                )
-            raise ValueError(
+                raise MasterSheetConfigError(_tab4_empty_message(clean_tab))
+            raise MasterSheetConfigError(
                 f"No valid SOP rule tab named '{clean_tab}' was found in the Master Sheet (or the tab is empty)"
             )
 
@@ -3045,7 +3990,7 @@ class PromptManager:
             visual_scan_targets=scan_targets,
             is_spot_check=is_spot_check_tab,
         )
-        return PromptModelConfig(
+        cfg = PromptModelConfig(
             active_prompt_version=clean_tab,
             active_model_version=resolved_model,
             fallback_model_version=fallback_model_ver,
@@ -3053,7 +3998,121 @@ class PromptManager:
             visual_scan_targets=scan_targets,
             rules=rules,
             system_instruction=sys_instruction,
+            prompt_source=prompt_source,
         )
+        if target_sheet_id and self._sheet_client is not None:
+            _store_last_known_good(target_sheet_id, (_cache_key_tab(clean_tab),), cfg)
+        return cfg
+
+    async def _read_tab_sheet_config(
+        self,
+        target_sheet_id: str,
+        clean_tab: str,
+        clean_model: str,
+        is_spot_check_tab: bool,
+    ) -> tuple[str, str, List[SopRuleItem]]:
+        """(model, fallback_model, rules) for one tab under ONE shared 45s monotonic deadline.
+
+        Tab0 is read only to inherit the model when none was requested; a Tab0 failure keeps the
+        configured fallback model with a warning (the rules tab decides success). A missing Tab4 gets
+        one `ensure_master_sheet_validations(force=True)` auto-create and one re-read; 0 rules is a
+        configuration error (fast-fail, never served from cache)."""
+        assert self._sheet_client is not None
+        client = self._sheet_client
+        deadline = _monotonic() + MASTER_SHEET_DEADLINE_SEC
+        fallback_model_ver = config.fallback_model_version
+        if not clean_model:
+            try:
+                pointers = await call_master_sheet_with_deadline(
+                    "Tab0 model pointer read",
+                    lambda: client.read_tab0_pointers(target_sheet_id),
+                    deadline=deadline,
+                    sheet_id=target_sheet_id,
+                )
+                clean_model = (
+                    pointers.get("Active_Model_Version")
+                    or pointers.get("Fallback_Model_Version")
+                    or config.fallback_model_version
+                )
+                fallback_model_ver = pointers.get("Fallback_Model_Version") or config.fallback_model_version
+            except MasterSheetUnavailableError as exc:
+                logger.warning("Could not read Tab0 model pointers for %s: %s", clean_tab, exc)
+                clean_model = config.fallback_model_version
+        if is_spot_check_tab:
+            for t4 in TAB4_ALIASES:
+                _SHEET_RANGE_CACHE.pop(f"{target_sheet_id}:{t4}!A1:J100", None)
+        try:
+            tab_rules = await call_master_sheet_with_deadline(
+                f"rules tab {clean_tab!r} read",
+                lambda: client.read_prompt_tab_rules(target_sheet_id, clean_tab),
+                deadline=deadline,
+                sheet_id=target_sheet_id,
+            )
+        except MasterSheetUnavailableError as exc:
+            # M2-H-03: only a MISSING Tab4 (HTTP 400 "Unable to parse range") with budget left gets one
+            # bounded auto-create + re-read. Transient faults (5xx / timeouts / resets) and 401/403/404
+            # re-raise immediately so the 45s budget and the 0-retry config contract both hold.
+            cause = exc.__cause__
+            missing_tab = isinstance(exc, MasterSheetConfigError) and (
+                (cause is not None and _http_status_of_exc(cause) == 400)
+                or "Unable to parse range" in str(cause if cause is not None else exc)
+            )
+            if not (is_spot_check_tab and missing_tab and deadline - _monotonic() > 2.5):
+                raise
+            ensure_timeout = max(2.0, min(15.0, deadline - _monotonic() - 1.0))
+            try:
+                await asyncio.wait_for(
+                    self.ensure_master_sheet_validations(sheet_id=target_sheet_id, force=True),
+                    timeout=ensure_timeout,
+                )
+            except MasterSheetUnavailableError:
+                raise
+            except (asyncio.TimeoutError, TimeoutError) as exc_t:
+                raise MasterSheetUnavailableError(
+                    f"Master SOP source {target_sheet_id!r} unavailable while auto-creating `{clean_tab}` "
+                    f"(timed out after {ensure_timeout:.1f}s)"
+                ) from exc_t
+            except Exception as exc_e:
+                if is_master_sheet_config_failure(exc_e):
+                    raise MasterSheetConfigError(
+                        f"Cannot read tab `{clean_tab}` from the Master Sheet ({exc}). "
+                        f"Please confirm that `{clean_tab}` exists in the Master Sheet and contains at least 1 rule."
+                    ) from exc_e
+                raise MasterSheetUnavailableError(
+                    f"Master SOP source {target_sheet_id!r} unavailable while auto-creating `{clean_tab}` "
+                    f"({exc_e.__class__.__name__}: {exc_e})"
+                ) from exc_e
+            try:
+                tab_rules = await call_master_sheet_with_deadline(
+                    f"rules tab {clean_tab!r} re-read after auto-create",
+                    lambda: client.read_prompt_tab_rules(target_sheet_id, clean_tab),
+                    deadline=deadline,
+                    sheet_id=target_sheet_id,
+                )
+            except MasterSheetConfigError as exc2:
+                raise MasterSheetConfigError(
+                    f"Cannot read tab `{clean_tab}` from the Master Sheet ({exc2}). "
+                    f"Please confirm that `{clean_tab}` exists in the Master Sheet and contains at least 1 rule."
+                ) from exc2
+            except MasterSheetUnavailableError:
+                raise
+            except Exception as exc2:
+                if exc.is_config_error or is_master_sheet_config_failure(exc2):
+                    raise MasterSheetConfigError(
+                        f"Cannot read tab `{clean_tab}` from the Master Sheet ({exc}). "
+                        f"Please confirm that `{clean_tab}` exists in the Master Sheet and contains at least 1 rule."
+                    ) from exc2
+                raise MasterSheetUnavailableError(
+                    f"Master SOP source {target_sheet_id!r} unavailable while auto-creating `{clean_tab}` "
+                    f"({exc2.__class__.__name__}: {exc2})"
+                ) from exc2
+        if not tab_rules:
+            if is_spot_check_tab:
+                raise MasterSheetConfigError(_tab4_empty_message(clean_tab))
+            raise MasterSheetConfigError(
+                f"Master SOP source {target_sheet_id!r} tab {clean_tab!r} returned 0 valid SOP rules"
+            )
+        return clean_model, fallback_model_ver, list(tab_rules)
 
     async def load_scheduled_eval_rules_with_diagnostics(
         self, sheet_id: Optional[str] = None

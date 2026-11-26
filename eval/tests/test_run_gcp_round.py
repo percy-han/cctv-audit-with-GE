@@ -286,6 +286,42 @@ class ClipRetryAndResumeTest(unittest.TestCase):
             self.assertEqual(len(resumed["completed_segments"]), len(vids))
 
 
+class SharedCkptPrefixKeyTest(unittest.TestCase):
+    """The shared clip-checkpoint key must change whenever the SOP text or auditor runtime changes."""
+
+    BASE = dict(
+        eval_id="EVAL-EXAMPLE-01",
+        prompt_tab_name="Prompt_v1.0_Standard",
+        model_version="gemini-3.8-flash",
+        golden_version="golden_v1@9426fe9b52",
+    )
+    SOP = "A4 GLOVE_WEAR: report bare hands only when ..."
+    RUNTIME = "mode=agentic|step1_thinking=dynamic|retry_budget=12288"
+
+    def _prefix(self, **over):
+        kw = dict(self.BASE, system_instruction=self.SOP, runtime_signature=self.RUNTIME)
+        kw.update(over)
+        return rgr.build_shared_ckpt_prefix(**kw)
+
+    def test_identical_config_gives_identical_prefix_for_crash_resume(self):
+        self.assertEqual(self._prefix(), self._prefix())
+        self.assertTrue(self._prefix().startswith("eval/ckpt_shared/"))
+
+    def test_editing_sop_rule_in_same_prompt_tab_changes_prefix(self):
+        edited = self.SOP + " Inspect an open-view frame within ±5s first."
+        self.assertNotEqual(self._prefix(), self._prefix(system_instruction=edited))
+
+    def test_runtime_signature_change_changes_prefix(self):
+        other = "mode=agentic|step1_thinking=24576|retry_budget=12288"
+        self.assertNotEqual(self._prefix(), self._prefix(runtime_signature=other))
+        self.assertNotEqual(self._prefix(), self._prefix(runtime_signature="mode=static|step1_thinking=dynamic|retry_budget=12288"))
+
+    def test_legacy_four_field_key_differs_from_sop_aware_key(self):
+        legacy = rgr.build_shared_ckpt_prefix(**self.BASE)
+        self.assertEqual(legacy, rgr.build_shared_ckpt_prefix(**self.BASE))
+        self.assertNotEqual(legacy, self._prefix())
+
+
 class ScoreRunApiTest(unittest.TestCase):
     def test_rejects_even_passes_and_empty_dir(self):
         with tempfile.TemporaryDirectory() as d:

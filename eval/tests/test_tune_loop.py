@@ -123,7 +123,7 @@ class TestPromptTuningLoop(unittest.TestCase):
         self.assertEqual(validate_layer2_rules(DEFAULT_CHAGEE_V25_RULES), [])
         rows = rules_to_sheet_rows(DEFAULT_CHAGEE_V25_RULES)
         self.assertEqual(len(rows), 25)  # 1 header + 24 rules
-        self.assertEqual(len(rows[0]), 9)
+        self.assertEqual(len(rows[0]), 10)  # Col J merge_window_sec
         parsed = parse_rules_from_sheet_rows(rows)
         self.assertEqual(parsed, list(DEFAULT_CHAGEE_V25_RULES))
 

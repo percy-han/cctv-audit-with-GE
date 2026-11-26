@@ -21,7 +21,7 @@ FOLDER = "1ExampleEvalResultsFolderId000000"
 
 
 def _fixture():
-    history = srp.load_history(HISTORY)
+    history = srp.load_history(HISTORY)[:5]
     score = json.loads(SCORE.read_text(encoding="utf-8"))
     record = next(r for r in history if r["run_id"] == "r02_run2")
     golden = srp.load_history(GOLDEN)

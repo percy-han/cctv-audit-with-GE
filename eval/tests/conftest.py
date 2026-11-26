@@ -24,6 +24,7 @@ NEEDS_PRIVATE_DATA = {
     "test_fallen_back_model_is_recorded_as_static_and_supporting_model_as_agentic",
     "test_default_signatures_reproduce_golden_v1_stable_set",
     "test_golden_v1_version_unchanged",
+    "test_shared_prefix_reuses_checkpoints_across_retriggered_run_ids",
 }
 
 
