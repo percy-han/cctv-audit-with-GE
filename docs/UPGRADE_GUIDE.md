@@ -132,6 +132,7 @@ ls -R "$BACKUP"
 - **方式 B（当初是上传离线 `.zip` 代码包的）**：
   先把当前旧代码备份一份（方便万一回滚），然后在 Cloud Shell 右上角点 **`⋮` → 上传（Upload）** 传入新版 `.zip` 包并覆盖代码文件：
   ```bash
+  source ~/.cctv_upgrade_env
   mkdir -p "$BACKUP/prev_code" && cp -a . "$BACKUP/prev_code/"
   rm -rf /tmp/cctv-new && mkdir -p /tmp/cctv-new && unzip -q -o ~/<换成新版代码包文件名>.zip -d /tmp/cctv-new
   NEW_DIR="$(dirname "$(find /tmp/cctv-new -maxdepth 3 -name main.tf -not -path '*/bootstrap/*' | head -1)")"
