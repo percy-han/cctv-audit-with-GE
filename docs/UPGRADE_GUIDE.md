@@ -76,8 +76,8 @@ MASTER_SHEET_ID="$(python3 -c 'import re,sys; m=re.search(r"^\s*master_prompt_sh
 
 gcloud config set project "$PROJECT_ID"
 
-# 关闭 Cloud Shell 容器内不通的 IPv6，防止 terraform 卡顿报错
-sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
+# 若在 Cloud Shell 容器内，关闭不通的 IPv6 防止 terraform 卡顿（普通电脑/无免密 sudo 环境自动跳过，绝不弹窗卡住）
+[ "${CLOUD_SHELL:-}" = "true" ] && sudo -n sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
 
 # 自动确保 Terraform >= 1.9.5
 if ! terraform version -json 2>/dev/null | python3 -c "import sys,json; v=json.load(sys.stdin).get('terraform_version','0.0'); sys.exit(0 if tuple(map(int,v.split('.')[:2]))>=(1,9) else 1)" 2>/dev/null; then
@@ -87,11 +87,22 @@ if ! terraform version -json 2>/dev/null | python3 -c "import sys,json; v=json.l
 fi
 export PATH="$HOME/.local/bin:$PATH"
 
-# 自动备份 4 个环境配置文件
+# 自动备份 4 个环境配置文件，并先把基础环境变量存盘（防止中途终端断线丢失）
 BACKUP=~/cctv-upgrade-backup-$(date +%Y%m%d-%H%M)
 mkdir -p "$BACKUP/bootstrap"
 cp "${ENV}.tfvars" "${ENV}.gcs.tfbackend" "$BACKUP/"
 cp "bootstrap/${ENV}.tfvars" "bootstrap/${ENV}.gcs.tfbackend" "$BACKUP/bootstrap/"
+
+cat > ~/.cctv_upgrade_env <<EOF
+export PATH="\$HOME/.local/bin:\$PATH"
+export GOOGLE_OAUTH_ACCESS_TOKEN="\$(gcloud auth print-access-token 2>/dev/null || true)"
+export ENV="$ENV"
+export PROJECT_ID="$PROJECT_ID"
+export REGION="$REGION"
+export MASTER_SHEET_ID="$MASTER_SHEET_ID"
+export BACKUP="$BACKUP"
+EOF
+source ~/.cctv_upgrade_env
 
 echo "=== 配置读取与备份完成 ==="
 echo "环境名 (ENV)        : $ENV"
@@ -112,6 +123,7 @@ ls -R "$BACKUP"
 
 - **方式 A（当初是用 `git clone` 拉代码的，最常见）**：
   ```bash
+  source ~/.cctv_upgrade_env
   git rev-parse --short HEAD > "$BACKUP/prev_git_commit.txt"
   git pull origin main
   ```
@@ -133,20 +145,27 @@ ls -R "$BACKUP"
 直接复制粘贴执行（这里同时给当前登录的管理员账号补上调用运行时服务账号更新总控表的签名权限，提前在 Step 3–4 期间完成云端生效；就算后面 Cloud Shell 断线重连，只要跑一句 `source ~/.cctv_upgrade_env` 就能找回所有变量）：
 
 ```bash
-cd bootstrap
-terraform init -reconfigure -backend-config="${ENV}.gcs.tfbackend" > /dev/null
-DEPLOY_CMD="$(terraform output -raw manual_deploy_command)"
-WORKER_SA="$(terraform output -raw worker_service_account)"
-cd ..
+source ~/.cctv_upgrade_env
 
-# 允许当前管理员账号在 Step 5 通过运行时服务账号无损更新在线 SOP 总控表
-gcloud iam service-accounts add-iam-policy-binding "$WORKER_SA" \
-  --project="$PROJECT_ID" \
-  --member="user:$(gcloud config get-value account)" \
-  --role="roles/iam.serviceAccountTokenCreator" >/dev/null
+DEPLOY_CMD=""
+WORKER_SA=""
+if ( cd bootstrap && terraform init -reconfigure -backend-config="${ENV}.gcs.tfbackend" >/dev/null ); then
+  DEPLOY_CMD="$(cd bootstrap && terraform output -raw manual_deploy_command)"
+  WORKER_SA="$(cd bootstrap && terraform output -raw worker_service_account)"
+fi
 
-cat > ~/.cctv_upgrade_env <<EOF
+if [ -z "$DEPLOY_CMD" ] || [ -z "$WORKER_SA" ]; then
+  echo "❌ 读取部署配置失败！请先运行 gcloud auth login 重新刷新登录态后再试。"
+else
+  # 允许当前管理员账号在 Step 5 通过运行时服务账号无损更新在线 SOP 总控表
+  gcloud iam service-accounts add-iam-policy-binding "$WORKER_SA" \
+    --project="$PROJECT_ID" \
+    --member="user:$(gcloud config get-value account)" \
+    --role="roles/iam.serviceAccountTokenCreator" >/dev/null
+
+  cat > ~/.cctv_upgrade_env <<EOF
 export PATH="\$HOME/.local/bin:\$PATH"
+export GOOGLE_OAUTH_ACCESS_TOKEN="\$(gcloud auth print-access-token 2>/dev/null || true)"
 export ENV="$ENV"
 export PROJECT_ID="$PROJECT_ID"
 export REGION="$REGION"
@@ -154,9 +173,9 @@ export MASTER_SHEET_ID="$MASTER_SHEET_ID"
 export BACKUP="$BACKUP"
 export DEPLOY_CMD='$DEPLOY_CMD'
 EOF
-source ~/.cctv_upgrade_env
-
-echo "✅ 部署命令与权限已就绪：$DEPLOY_CMD"
+  source ~/.cctv_upgrade_env
+  echo "✅ 部署命令与权限已就绪：$DEPLOY_CMD"
+fi
 ```
 
 **【阶段门禁】** 确认最后一行打印出了以 `gcloud builds submit` 开头的完整命令：
@@ -200,9 +219,14 @@ eval "${DEPLOY_CMD},_APPLY=false"
 source ~/.cctv_upgrade_env
 BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
 LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION")"
-echo "$LOG_TXT" | grep -E "Plan:|APPLY=false" || true
-if echo "$LOG_TXT" | grep -qE 'stack_teardown|google_storage_bucket\..*(destroy|must be replaced)'; then
-  echo "❌ 警告：发现存储桶或环境重建变更！请立即停止，不要执行 Step 4，把上方日志发给我方核查。"
+echo "$LOG_TXT" | grep -E '# .* (will be|must be)|Plan:|APPLY=false' || true
+
+DANGER_LINES="$(echo "$LOG_TXT" | grep -E '# .*(stack_teardown|google_storage_bucket\.).*(destroyed|replaced)' || true)"
+if ! echo "$LOG_TXT" | grep -q "APPLY=false: plan only, nothing was changed."; then
+  echo "❌ 预览构建未正常完成！请点开终端打印的 Cloud Build 日志链接查看报错。"
+elif [ -n "$DANGER_LINES" ]; then
+  echo "$DANGER_LINES"
+  echo "❌ 警告：发现存储桶或环境重建变更（见上方命中行）！请立即停止，不要执行 Step 4，把上方输出发给我方核查。"
 else
   echo "✅ 安全预览通过：未发现删库或重建动作，可以放心执行 Step 4！"
 fi
@@ -243,8 +267,13 @@ gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" | grep 
 
 ```bash
 source ~/.cctv_upgrade_env
-python3 -m venv .venv
-.venv/bin/pip install -q -r requirements.txt
+
+# 自动准备 Python 运行环境（兼容 Cloud Shell、Mac，以及未安装 python3-venv 的 Debian/Ubuntu 机器）
+if ! .venv/bin/python -c "import googleapiclient, pydantic, yaml" 2>/dev/null; then
+  rm -rf .venv
+  python3 -m venv .venv >/dev/null 2>&1 || (rm -rf .venv && python3 -m venv --without-pip .venv && curl -fsSL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python)
+  .venv/bin/pip install -q -r requirements.txt
+fi
 
 .venv/bin/python scripts/init_sop_sheet.py \
   --tfvars "${ENV}.tfvars" \
@@ -254,10 +283,10 @@ python3 -m venv .venv
   --preserve-config-tabs
 ```
 
-> *提示：如果在本地电脑（非 Cloud Shell）执行时报凭据错误，先跑一句 `gcloud auth application-default login` 再重跑上面最后一条命令即可。*
+> *提示：脚本会自动复用你当前的 `gcloud` 登录态；万一登录超时报错，跑一句 `gcloud auth login` 后重跑上面最后一条命令即可。*
 
 **看到什么算成功？**
-- 最后一行输出：`done: https://docs.google.com/spreadsheets/d/.../edit`
+- 末尾输出包含：`done: https://docs.google.com/spreadsheets/d/.../edit`（下方自带的一行 `next: share it...` 提示是给全新建表用的，存量升级无需理会）
 - 打开在线总控表扫一眼确认 3 件事：
   1. `Tab2_Scheduled_Jobs` 里你们原有的门店巡检行都在，D1 变成了 `Trigger_Hour_SGT`（小时数已自动 `+8` 换算成新加坡时间，例如原 UTC `18` 变成了新加坡凌晨 `02`），J1 多了 `Max_Concurrent_Stores`；
   2. `Prompt_v1.0_Standard` 变成了 24 条规则（A–J 共 10 列）；

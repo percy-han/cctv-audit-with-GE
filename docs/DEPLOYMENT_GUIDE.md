@@ -102,6 +102,8 @@ export CUSTOMER_DOMAIN="example.com"             # 6. 员工与督导登录用�
 export BOT_EMAIL="cctv-bot@example.com"          # 7. 第 2.1 节建好的 Workspace 机器人邮箱（纯 GCS 不接 Workspace 时填 ""）
 export ADMIN_EMAIL="your-admin@example.com"      # 8. 当前正在执行部署的管理员本人邮箱
 export BRAND_NAME="CHAGEE"                       # （可选）显示在 GE 里的品牌名
+# 自动复用当前 gcloud 登录态供本地 Terraform 使用（免跑 application-default login）
+export GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token 2>/dev/null || true)"
 EOF
 
 source ~/.cctv_deploy_env
@@ -114,8 +116,8 @@ echo "项目: $PROJECT_ID | 前缀: $PREFIX | 区域: $REGION | 企业域: $CUST
 source ~/.cctv_deploy_env
 gcloud config set project "$PROJECT_ID"
 
-# 1) 关闭 Cloud Shell 容器内无路由的 IPv6，防止 terraform 卡住
-sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
+# 1) 若在 Cloud Shell 容器内，关闭无路由的 IPv6 防止 terraform 卡住（本地电脑自动跳过，不弹密码框）
+[ "${CLOUD_SHELL:-}" = "true" ] && sudo -n sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
 
 # 2) 确保 Terraform 版本 >= 1.9.5
 if ! terraform version -json 2>/dev/null | python3 -c "import sys,json; v=json.load(sys.stdin).get('terraform_version','0.0'); sys.exit(0 if tuple(map(int,v.split('.')[:2]))>=(1,9) else 1)" 2>/dev/null; then
@@ -160,7 +162,16 @@ done
 
 ```bash
 source ~/.cctv_deploy_env
-python3 -m venv .venvs/deploy && .venvs/deploy/bin/pip install -q --require-hashes -r deploy/requirements-deploy.txt
+if ! .venvs/deploy/bin/python -c "import google.auth" 2>/dev/null; then
+  rm -rf .venvs/deploy
+  if python3 -m venv .venvs/deploy >/dev/null 2>&1; then
+    .venvs/deploy/bin/pip install -q --require-hashes -r deploy/requirements-deploy.txt
+  else
+    rm -rf .venvs/deploy && python3 -m venv --without-pip .venvs/deploy
+    curl -fsSL https://bootstrap.pypa.io/get-pip.py | .venvs/deploy/bin/python
+    .venvs/deploy/bin/pip install -q --require-hashes -r deploy/requirements-deploy.txt
+  fi
+fi
 .venvs/deploy/bin/python deploy/deploy_reasoning_engine.py --project-id "$PROJECT_ID" check-ge-prereqs --admin-email "$ADMIN_EMAIL" --fix-idp
 ```
 
@@ -253,35 +264,40 @@ echo "✅ 四份配置文件已生成：${ENV}.tfvars、${ENV}.gcs.tfbackend、b
 ```bash
 cd ~/cctv-audit-with-GE/bootstrap
 source ~/.cctv_deploy_env
-terraform init -reconfigure -backend-config="${ENV}.gcs.tfbackend"
-terraform apply -auto-approve -var-file="${ENV}.tfvars"
-
-DEPLOY_CMD="$(terraform output -raw manual_deploy_command)"
-DWD_CLIENT_ID="$(terraform output -raw workspace_dwd_client_id)"
-DWD_SCOPES="$(terraform output -raw workspace_dwd_scopes)"
-WORKER_SA="$(terraform output -raw worker_service_account)"
+DEPLOY_CMD=""
+if terraform init -reconfigure -backend-config="${ENV}.gcs.tfbackend" && \
+   terraform apply -auto-approve -var-file="${ENV}.tfvars"; then
+  DEPLOY_CMD="$(terraform output -raw manual_deploy_command)"
+  DWD_CLIENT_ID="$(terraform output -raw workspace_dwd_client_id)"
+  DWD_SCOPES="$(terraform output -raw workspace_dwd_scopes)"
+  WORKER_SA="$(terraform output -raw worker_service_account)"
+fi
 cd ~/cctv-audit-with-GE
 
-# 允许当前执行部署的管理员账号在阶段 B 通过运行时服务账号验证 DWD 与自动生成 SOP 总控表
-gcloud iam service-accounts add-iam-policy-binding "$WORKER_SA" \
-  --project="$PROJECT_ID" \
-  --member="user:$(gcloud config get-value account)" \
-  --role="roles/iam.serviceAccountTokenCreator" >/dev/null
+if [ -z "$DEPLOY_CMD" ]; then
+  echo "❌ Bootstrap 未完成，请先检查上方报错（若登录过期先执行 gcloud auth login）后再试！"
+else
+  # 允许当前执行部署的管理员账号在阶段 B 通过运行时服务账号验证 DWD 与自动生成 SOP 总控表
+  gcloud iam service-accounts add-iam-policy-binding "$WORKER_SA" \
+    --project="$PROJECT_ID" \
+    --member="user:$(gcloud config get-value account)" \
+    --role="roles/iam.serviceAccountTokenCreator" >/dev/null
 
-# 把自动生成的部署命令追加保存到环境变量文件，方便后续直接调用
-sed -i '/^export DEPLOY_CMD=/d' ~/.cctv_deploy_env
-printf "export DEPLOY_CMD='%s'\n" "$DEPLOY_CMD" >> ~/.cctv_deploy_env
-source ~/.cctv_deploy_env
+  # 把自动生成的部署命令追加保存到环境变量文件，方便后续直接调用
+  sed -i '/^export DEPLOY_CMD=/d' ~/.cctv_deploy_env
+  printf "export DEPLOY_CMD='%s'\n" "$DEPLOY_CMD" >> ~/.cctv_deploy_env
+  source ~/.cctv_deploy_env
 
-echo ""
-echo "=========================================================="
-echo "✅ Bootstrap 初始化完成！下面两行可以现在就发给 Workspace 超级管理员提前配 B1："
-echo "👉 Client ID (客户端 ID) : $DWD_CLIENT_ID"
-echo "👉 OAuth Scopes (权限范围): $DWD_SCOPES"
-echo "=========================================================="
-echo "⏳ 等待 60 秒让 Google Cloud 新建账号权限在全球节点生效..."
-sleep 60
-echo "✅ 等待结束，可以执行 A4！"
+  echo ""
+  echo "=========================================================="
+  echo "✅ Bootstrap 初始化完成！下面两行可以现在就发给 Workspace 超级管理员提前配 B1："
+  echo "👉 Client ID (客户端 ID) : $DWD_CLIENT_ID"
+  echo "👉 OAuth Scopes (权限范围): $DWD_SCOPES"
+  echo "=========================================================="
+  echo "⏳ 等待 60 秒让 Google Cloud 新建账号权限在全球节点生效..."
+  sleep 60
+  echo "✅ 等待结束，可以执行 A4！"
+fi
 ```
 
 #### A4. 云端变更预览（先看不改，首次会自动打包镜像，约 5–8 分钟）
@@ -363,7 +379,11 @@ echo "OAuth 范围 (Scopes)   : $(terraform output -raw workspace_dwd_scopes)"
 
 ```bash
 cd ~/cctv-audit-with-GE && source ~/.cctv_deploy_env
-python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt
+if ! .venv/bin/python -c "import googleapiclient, pydantic, yaml" 2>/dev/null; then
+  rm -rf .venv
+  python3 -m venv .venv >/dev/null 2>&1 || (rm -rf .venv && python3 -m venv --without-pip .venv && curl -fsSL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python)
+  .venv/bin/pip install -q -r requirements.txt
+fi
 .venv/bin/python scripts/init_sop_sheet.py --tfvars "${ENV}.tfvars" --check-dwd
 ```
 
@@ -546,7 +566,11 @@ echo "🏠 统一门户首页地址：$(terraform output -raw portal_url)/portal
 - 如需后续刷新 GCS 上的规则表：
   ```bash
   cd ~/cctv-audit-with-GE && source ~/.cctv_deploy_env
-  [ -d .venv ] || (python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt)
+  if ! .venv/bin/python -c "import googleapiclient, pydantic, yaml" 2>/dev/null; then
+    rm -rf .venv
+    python3 -m venv .venv >/dev/null 2>&1 || (rm -rf .venv && python3 -m venv --without-pip .venv && curl -fsSL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python)
+    .venv/bin/pip install -q -r requirements.txt
+  fi
   .venv/bin/python scripts/init_sop_sheet.py --gcs-uri "gs://${PROJECT_ID}-${PREFIX}-workspace/sop/master_sheet.xlsx" --tfvars "${ENV}.tfvars"
   ```
 - 注意：纯 GCS 模式下没有单店 Google Drive 权限可查，复核台访问完全由 `portal_allowed_members` 登录名单控制。
@@ -685,9 +709,13 @@ gcloud logging read "resource.type=\"cloud_run_job\" AND resource.labels.job_nam
 
 ```bash
 cd ~/cctv-audit-with-GE && source ~/.cctv_deploy_env
-[ -d .venvs/deploy ] || (python3 -m venv .venvs/deploy && .venvs/deploy/bin/pip install -q --require-hashes -r deploy/requirements-deploy.txt)
+if ! .venvs/deploy/bin/python -c "import google.auth" 2>/dev/null; then
+  rm -rf .venvs/deploy
+  python3 -m venv .venvs/deploy >/dev/null 2>&1 || (rm -rf .venvs/deploy && python3 -m venv --without-pip .venvs/deploy && curl -fsSL https://bootstrap.pypa.io/get-pip.py | .venvs/deploy/bin/python)
+  .venvs/deploy/bin/pip install -q --require-hashes -r deploy/requirements-deploy.txt
+fi
 export PATH="$PWD/.venvs/deploy/bin:$PATH"
-sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 2>/dev/null || true
+[ "${CLOUD_SHELL:-}" = "true" ] && sudo -n sysctl -w net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
 
 # 1. 销毁主体服务与 GE 应用
 terraform init -reconfigure -backend-config="${ENV}.gcs.tfbackend"

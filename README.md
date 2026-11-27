@@ -182,7 +182,11 @@ flowchart TD
 ### 6.1 运行单元测试
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt pytest
+if ! .venv/bin/python -c "import pytest" 2>/dev/null; then
+  rm -rf .venv
+  python3 -m venv .venv >/dev/null 2>&1 || (rm -rf .venv && python3 -m venv --without-pip .venv && curl -fsSL https://bootstrap.pypa.io/get-pip.py | .venv/bin/python)
+  .venv/bin/pip install -q -r requirements.txt pytest
+fi
 # 两个测试目录请分开独立运行
 .venv/bin/python -m pytest tests/ -q -p no:cacheprovider
 .venv/bin/python -m pytest eval/tests -q -p no:cacheprovider
