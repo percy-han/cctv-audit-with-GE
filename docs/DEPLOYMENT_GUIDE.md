@@ -527,22 +527,61 @@ gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" | grep 
 
 ### 阶段 C（可选）：给统一门户首页添加快捷跳转按钮（约 3 分钟）
 
-统一门户首页（`<portal_url>/portal`）上半部分是快捷跳转按钮，下半部分是全部稽核任务列表。现在阶段 A、B 都已完成，你手头已经有了 GE 聊天页网址、Chat 通知群网址和 Drive 视频总目录网址，随时可以把它们配到首页顶部：
+统一门户首页（`<portal_url>/portal`）下半部分会自动列出所有稽核任务与人工复核进度；上半部分是一排快捷入口卡片（系统已默认自动生成 **「⚙️ SOP 与定时任务总控表」** 按钮排在最后）。现在阶段 A、B 都已完成，可以把 GE 聊天页、Chat 通知群和 Drive 视频目录也配到首页顶部，让督导只收藏一个网址就能跳去所有常用入口：
 
-**C1. 把快捷按钮追加写进 `${ENV}.tfvars`**
+**C1. 去哪里复制每个按钮的完整网址？（直接复制浏览器地址栏整条 `https://...`，不用自己截取 ID）**
 
-打开 `${ENV}.tfvars`，在文件末尾加上下面这段（把网址换成你们真实的 `https://` 链接，按钮数量和文字可自由增删；「⚙️ SOP 总控表」按钮系统会自动排在最后，不用重复写）：
+| 推荐按钮 | 去哪里复制完整链接 |
+| :--- | :--- |
+| **💬 打开 GE 发起稽核** | 在浏览器打开督导使用的 **Gemini Enterprise 聊天网页**，直接复制地址栏整条链接（形如 `https://vertexaisearch.cloud.google.com/home/cid/...`） |
+| **🔔 稽核通知群** | 在浏览器打开接收稽核通知卡片的 **Google Chat 群（Space）**，直接复制地址栏整条链接（形如 `https://chat.google.com/...` 或 `https://mail.google.com/chat/...`） |
+| **📁 门店监控视频总目录** | 在浏览器打开 Google Drive 里的 **`📁 cctv-audit/Video`（或顶层 `cctv-audit`）文件夹**，直接复制地址栏整条链接 |
+| **📊 黄金集评测目录（可选）** | 打开 Google Drive 里的 `📁 cctv-audit/evaluation` 文件夹复制地址栏整条链接；没有可不写这一项 |
+
+**C2. 写进 `${ENV}.tfvars` 并做 1 秒本地语法检查**
+
+1. 在 Cloud Shell 执行 `source ~/.cctv_deploy_env && cloudshell edit "${ENV}.tfvars"` 打开图形编辑器（本地终端可用 `nano "${ENV}.tfvars"`），在文件末尾追加（按钮数量、顺序、中英文标题与 `description` 灰色小字说明均可自由定制；「SOP 总控表」按钮会自动排在最后，不用重复写）：
 
 ```hcl
 portal_quick_links = [
-  { id = "ge",     title_zh = "💬 打开 GE 发起稽核",  title_en = "💬 Launch Audit in GE",    url = "https://vertexaisearch.cloud.google.com/home/cid/<你们的GE网址>" },
-  { id = "chat",   title_zh = "🔔 稽核通知群",        title_en = "🔔 Audit Alert Space",     url = "https://chat.google.com/room/<你们的通知群ID>" },
-  { id = "drive",  title_zh = "📁 门店监控视频总目录", title_en = "📁 Store CCTV Drive Root", url = "https://drive.google.com/drive/folders/<你们的视频总目录ID>" },
-  { id = "golden", title_zh = "📊 黄金集评测目录",     title_en = "📊 Golden Set Folder",     url = "https://drive.google.com/drive/folders/<评测目录ID>" },
+  {
+    id          = "ge"
+    title_zh    = "💬 打开 GE 发起稽核"
+    title_en    = "💬 Launch Audit in GE"
+    url         = "<粘贴完整的 GE 网页地址 https://...>"
+    description = "进入 Gemini Enterprise 发起单店稽核或专项抽检"
+  },
+  {
+    id          = "chat"
+    title_zh    = "🔔 稽核通知群"
+    title_en    = "🔔 Audit Alert Space"
+    url         = "<粘贴完整的 Google Chat 通知群地址 https://...>"
+    description = "查看任务启动、完成与定时巡检汇总卡片"
+  },
+  {
+    id          = "drive"
+    title_zh    = "📁 门店监控视频总目录"
+    title_en    = "📁 Store CCTV Drive Root"
+    url         = "<粘贴完整的 Google Drive 视频总目录地址 https://...>"
+    description = "按门店上传监控视频与查看历史报告表"
+  },
 ]
 ```
 
-**C2. 一键更新门户并验收（只改配置不重编镜像，约 2–3 分钟）**
+2. 按 `Ctrl+S`（Mac `Cmd+S`）保存后，在终端复制运行下面这段 1 秒本地语法检查：
+
+```bash
+cd ~/cctv-audit-with-GE && source ~/.cctv_deploy_env
+if ! terraform fmt -write=false "${ENV}.tfvars" >/dev/null; then
+  echo "❌ 配置文件括号或引号格式有误，请看上方提示的行号修正！"
+elif python3 -c 'import re,sys; t=open(sys.argv[1]).read(); n=len(re.findall(r"(?m)^\s*portal_quick_links\s*=",t)); sys.exit(1 if n!=1 or "<粘贴" in t else 0)' "${ENV}.tfvars"; then
+  echo "✅ 门户快捷按钮配置检查通过！可以执行 C3 更新。"
+else
+  echo "❌ 请检查：1) 是否把 <粘贴...> 换成了真实 https:// 网址；2) 文件里是否只保留了一段 portal_quick_links。"
+fi
+```
+
+**C3. 一键更新门户并验收（只改配置不重编镜像，约 2–3 分钟）**
 
 直接在终端复制粘贴执行：
 
@@ -554,7 +593,7 @@ eval "$DEPLOY_CMD"                  # 正式生效
 echo "🏠 统一门户首页地址：$(terraform output -raw portal_url)/portal"
 ```
 
-刷新门户首页确认按钮都能正常跳转，发给督导团队收藏到浏览器书签即可！
+刷新门户首页确认按钮都能正常跳转，发给督导团队收藏到浏览器书签即可（以后想增删或改按钮文字，修改 `portal_quick_links` 后重跑 C2、C3 即可）！
 
 ---
 

@@ -14,7 +14,7 @@
 | 顺序 | 步骤 | 是否必做 | 谁来操作 | 预计耗时 | 做完看到什么才算成功 |
 | :-: | :--- | :-: | :--- | :-: | :--- |
 | **Step 1** | 打开 Cloud Shell、自动读取配置、备份并拉取新代码 | 必做 | GCP 项目管理员 | 5 分钟 | 打印出你们的 `PROJECT_ID`、`MASTER_SHEET_ID` 和 `DEPLOY_CMD`，且 4 个配置文件已备份 |
-| **Step 2** | 配置门户首页快捷按钮 / 调整全局并发上限 | **可选** | GCP 项目管理员 | 3 分钟 | 不需要就直接跳到 Step 3；以后随时也能加 |
+| **Step 2** | 配置「统一门户首页」顶部的快捷入口按钮（及可选全局并发上限） | **建议配（也可后补）** | GCP 项目管理员 + 业务方提供链接 | 3 分钟 | 本地语法检查打印 **`✅ 门户快捷按钮配置检查通过`**（暂不配可直接跳到 Step 3） |
 | **Step 3** | 云端变更预览（只看不改，安全检查） | 必做 | GCP 项目管理员 | 5–8 分钟 | 自检命令打印 **`✅ 安全预览通过`** |
 | **Step 4** | 正式升级云端服务 | 必做 | GCP 项目管理员 | 8–15 分钟 | 构建状态 `SUCCESS`，且自检打印 **`CONVERGED: post-apply plan is empty.`** |
 | **Step 5** | 一键无损升级在线 SOP 总控表 | 必做 | GCP 项目管理员 | 3 分钟 | 打印 `done: https://docs.google.com/spreadsheets/d/...`，原有定时任务都在 |
@@ -185,23 +185,84 @@ fi
 
 ---
 
-## Step 2（可选）：给门户首页加快捷跳转按钮（约 3 分钟）
+## Step 2：配置「门店 AI 视频稽核 · 统一门户首页」快捷按钮（推荐配置，约 3 分钟）
 
-**跳过这一步完全不影响升级**：门户首页照样能用，顶部默认自带「⚙️ SOP 总控表」按钮。以后哪天想加，随时改完跑一遍 Step 3–4 即可（只需 2 分钟）。
+### 2-1. 先搞懂这一步是在配什么？
 
-如果想现在加上，打开 `${ENV}.tfvars`，在文件最末尾追加下面这段（把 `<...>` 换成你们真实的网址，必须 `https://` 开头）：
+升级到 v2 后，系统会自动开启 **「门店 AI 视频稽核 · 统一门户首页」**（网址是 `<复核台地址>/portal`，升级完在 Step 6-1 会打印出来）：
+- **下半部分（零配置自动生效）**：自动汇总展示所有稽核任务列表（GE 发起 / 定时巡检 / 黄金集测评）和人工复核进度。
+- **上半部分（快捷入口卡片区）**：让督导以后**只收藏这一个门户首页网址**，就能从页面顶部一键点进常用的工作页面：
+  - 系统已经**自动生成**了 **「⚙️ SOP 与定时任务总控表」** 按钮排在最后，**不需要手动配置**；
+  - 如果你们还想在顶部放上 **「💬 打开 GE 发起稽核」「🔔 稽核通知群」「📁 门店监控视频总目录」** 等按钮，就在这一步把链接填进配置文件 `${ENV}.tfvars`。
+  - *（如果眼下手头还没集齐这些链接，也可以**先跳过 Step 2 直接做 Step 3**，丝毫不影响升级和门户首页使用；等哪天收集好链接了，随时按本节填好再跑一遍 Step 3 和 Step 4，无需重跑 Step 5，2–3 分钟即可生效。）*
 
-```hcl
-portal_quick_links = [
-  { id = "ge",    title_zh = "💬 打开 GE 发起稽核",  title_en = "💬 Launch Audit in GE",    url = "https://vertexaisearch.cloud.google.com/home/cid/<你们的GE网址后缀>" },
-  { id = "chat",  title_zh = "🔔 稽核通知群",        title_en = "🔔 Audit Alert Space",     url = "https://chat.google.com/room/<你们的通知群ID>" },
-  { id = "drive", title_zh = "📁 门店监控视频总目录", title_en = "📁 Store CCTV Drive Root", url = "https://drive.google.com/drive/folders/<你们的视频总目录ID>" },
-]
-```
+### 2-2. 去哪里找每个按钮要填的网址？（整条复制，不要自己截取 ID！）
 
-> *提示：如果你们门店数较多，想调整所有定时任务加起来同时跑的最大门店数（默认 `20` 家），也可以顺手加一行 `scheduled_max_concurrent_stores_total = 20`。*
+请找业务同事或管理员在浏览器打开对应页面，**直接复制浏览器地址栏里整条 `https://...` 开头的完整链接**（不要自己拆解或截取中间的 ID）：
 
-**【阶段门禁】** 保存文件后进入 Step 3。
+| 推荐按钮 | 去哪里复制完整链接 | 链接长什么样（示例） |
+| :--- | :--- | :--- |
+| **💬 打开 GE 发起稽核** | 在浏览器打开督导平时用的 **Gemini Enterprise 聊天网页**，复制地址栏整条链接。<br>*(若管理员手头没存该网址，可去 GCP 控制台 → Gemini Enterprise → 点进你们的应用查 Web App 地址)* | `https://vertexaisearch.cloud.google.com/home/cid/...` |
+| **🔔 稽核通知群** | 在浏览器打开接收稽核通知卡片的 **Google Chat 群（Space）**，复制地址栏整条链接 | `https://chat.google.com/...` 或 `https://mail.google.com/chat/...` |
+| **📁 门店监控视频总目录** | 在浏览器打开 Google Drive 里的 **门店监控视频根文件夹**，复制地址栏整条链接 | `https://drive.google.com/drive/folders/...` |
+| **📊 黄金集评测目录（可选）** | 若有黄金集或测评报告 Google Drive 文件夹，打开后复制地址栏整条链接；没有就不放这一个按钮 | `https://drive.google.com/drive/folders/...` |
+
+### 2-3. 把按钮配置写进 `${ENV}.tfvars`
+
+1. **打开配置文件**：在 Cloud Shell 终端执行下面这行命令，会在网页上方直接弹出图形化文本编辑器打开你们的配置文件（如果是在普通 Linux/Mac 终端，把 `cloudshell edit` 换成 `nano` 或 `vim`）：
+   ```bash
+   source ~/.cctv_upgrade_env
+   cloudshell edit "${ENV}.tfvars"
+   ```
+2. **滚动到文件最末尾，粘贴并填入你们自己的真实网址**（按钮数量、顺序、中英文名字都能自由增删；注意整个文件里只保留一段 `portal_quick_links = [...]`，不要重复粘贴两段）：
+   ```hcl
+   portal_quick_links = [
+     {
+       id          = "ge"
+       title_zh    = "💬 打开 GE 发起稽核"
+       title_en    = "💬 Launch Audit in GE"
+       url         = "<粘贴完整的 GE 网页地址 https://...>"
+       description = "进入 Gemini Enterprise 发起单店稽核或专项抽检"
+     },
+     {
+       id          = "chat"
+       title_zh    = "🔔 稽核通知群"
+       title_en    = "🔔 Audit Alert Space"
+       url         = "<粘贴完整的 Google Chat 通知群地址 https://...>"
+       description = "查看任务启动、完成与定时巡检汇总卡片"
+     },
+     {
+       id          = "drive"
+       title_zh    = "📁 门店监控视频总目录"
+       title_en    = "📁 Store CCTV Drive Root"
+       url         = "<粘贴完整的 Google Drive 视频总目录地址 https://...>"
+       description = "按门店上传监控视频与查看历史报告表"
+     },
+   ]
+   ```
+
+   **每个字段含义速查**：
+   - `id`：按钮英文代号（自己随便起，如 `"ge"`、`"chat"`，互相不重复即可）；
+   - `title_zh` / `title_en`：门户切换中文 / 英文界面时显示的按钮标题；
+   - `url`：点击后新窗口打开的完整网址，**必须以 `https://` 或 `http://` 开头**；
+   - `description`（可选）：按钮标题下方显示的一行灰色小字说明，不需要可填 `""` 或直接删掉该行；
+   - *切记不用写「SOP 总控表」按钮，系统会自动把它排在最后一个。*
+
+   > *顺手可选配置：如果你们门店数较多，想调整所有定时任务加起来同时运行的最大门店数（默认 `20` 家，可填 `1`–`100`），也可以在文件末尾加一行：`scheduled_max_concurrent_stores_total = 20`。*
+
+3. **按 `Ctrl+S`（Mac 按 `Cmd+S`）保存文件**，然后在终端复制运行下面这段**1 秒本地语法检查**（防止漏引号、漏括号或忘了替换 `<粘贴...>` 占位符）：
+   ```bash
+   source ~/.cctv_upgrade_env
+   if ! terraform fmt -write=false "${ENV}.tfvars" >/dev/null; then
+     echo "❌ 配置文件括号或引号格式有误，请看上方提示的行号修正！"
+   elif python3 -c 'import re,sys; t=open(sys.argv[1]).read(); n=len(re.findall(r"(?m)^\s*portal_quick_links\s*=",t)); sys.exit(1 if n!=1 or "<粘贴" in t else 0)' "${ENV}.tfvars"; then
+     echo "✅ 门户快捷按钮配置检查通过！可以进入 Step 3。"
+   else
+     echo "❌ 请检查：1) 是否把 <粘贴...> 换成了真实 https:// 网址；2) 文件里是否只保留了一段 portal_quick_links。"
+   fi
+   ```
+
+**【阶段门禁】** 跳过 Step 2 的直接进 Step 3；配置了按钮的，看到 **`✅ 门户快捷按钮配置检查通过！`** 后进入 Step 3。
 
 ---
 
