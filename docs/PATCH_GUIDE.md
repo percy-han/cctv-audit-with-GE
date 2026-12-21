@@ -55,7 +55,7 @@ cd ~/cctv-audit-with-GE   # 如果当初放在别的目录名，请改成实际�
 ls -1 *.tfvars
 ```
 
-除了模板 `example.tfvars` 外，会看到你们自己的配置文件（例如 `prod.tfvars`，那环境名就是 `prod`）。
+除了模板 `example.tfvars`、以及名字带 `.auto.tfvars` 的附加配置（如 `chat_webhook.auto.tfvars`，不用管）外，剩下那个就是你们自己的配置文件（例如 `prod.tfvars`，那环境名就是 `prod`）。
 
 **1-2. 读取配置并准备工具**
 
@@ -136,10 +136,13 @@ fi
     NEW_MAIN="$(find /tmp/cctv-new -maxdepth 3 -name main.tf -not -path '*/bootstrap/*' | head -1)"
     if [ -n "$NEW_MAIN" ]; then
       NEW_DIR="$(dirname "$NEW_MAIN")"
-      cp -a "$NEW_DIR"/. ./
-      cp "$BACKUP/prev_code/${ENV}.tfvars" "$BACKUP/prev_code/${ENV}.gcs.tfbackend" ./
-      cp "$BACKUP/prev_code/bootstrap/${ENV}.tfvars" "$BACKUP/prev_code/bootstrap/${ENV}.gcs.tfbackend" ./bootstrap/
-      echo "✅ 新代码已就位（离线包），旧代码已备份到 $BACKUP/prev_code"
+      if cp -a --remove-destination "$NEW_DIR"/. ./ \
+         && cp "$BACKUP/prev_code/${ENV}.tfvars" "$BACKUP/prev_code/${ENV}.gcs.tfbackend" ./ \
+         && cp "$BACKUP/prev_code/bootstrap/${ENV}.tfvars" "$BACKUP/prev_code/bootstrap/${ENV}.gcs.tfbackend" ./bootstrap/; then
+        echo "✅ 新代码已就位（离线包），旧代码已备份到 $BACKUP/prev_code"
+      else
+        echo "❌ 复制新代码失败，请停止，不要进入 1-4，把上面的报错截图发给我方。"
+      fi
     else
       echo "❌ 代码包里没找到 main.tf，请停止，联系我方确认代码包。"
     fi
@@ -180,7 +183,12 @@ if [ -z "${DEPLOY_CMD:-}" ]; then
   echo "❌ 没有部署命令，请先完成 Step 1 的 1-4。"
 elif eval "${DEPLOY_CMD},_APPLY=false"; then
   BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
-  LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION")"
+  # 云端日志在构建结束后可能晚几十秒才完整可读，这里最多等 3 分钟
+  for i in $(seq 1 18); do
+    LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" 2>/dev/null)"
+    echo "$LOG_TXT" | grep -q "APPLY=false: plan only" && break
+    sleep 10
+  done
   echo "$LOG_TXT" | grep -E '# .* (will be|must be)|Plan:|APPLY=false' || true
   DANGER_LINES="$(echo "$LOG_TXT" | grep -E '# .*(stack_teardown|google_storage_bucket\.).*(destroyed|replaced)' || true)"
   if ! echo "$LOG_TXT" | grep -q "APPLY=false: plan only, nothing was changed."; then
@@ -210,12 +218,19 @@ if [ -z "${DEPLOY_CMD:-}" ]; then
   echo "❌ 没有部署命令，请先完成 Step 1 的 1-4。"
 elif eval "$DEPLOY_CMD"; then
   BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
-  gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" | grep -E "CONVERGED:|NOT CONVERGED" || echo "❌ 没找到核验结论，请点开 Cloud Build 日志链接查看。"
+  # 云端日志在构建结束后可能晚几十秒才完整可读，这里最多等 3 分钟
+  for i in $(seq 1 18); do
+    LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" 2>/dev/null)"
+    echo "$LOG_TXT" | grep -q "CONVERGED:" && break
+    sleep 10
+  done
+  echo "$LOG_TXT" | grep -E "CONVERGED:|NOT CONVERGED" || echo "❌ 没找到核验结论，请点开 Cloud Build 日志链接查看。"
 else
   echo "❌ 部署失败，请查看上方报错，并把截图发给我方。"
 fi
 ```
 
+- 终端提示 `gcloud builds submit only displays logs from Cloud Storage...` 属于正常提示，不用管；随后会自动拉取云端日志做核验。
 - 期间终端可能长时间显示 `Waiting for build to complete.`。就算浏览器断开，任务也会在云端继续跑，可以在控制台 **Cloud Build → 历史记录** 查看结果，不要重复提交。
 
 **【阶段门禁】** 构建 `STATUS` 为 **`SUCCESS`**，且打印 **`CONVERGED: post-apply plan is empty.`** → 进入 Step 4。
@@ -241,7 +256,11 @@ fi
   ```bash
   source ~/.cctv_patch_env && cd "$REPO_DIR"
   if [ -s "$BACKUP/prev_git_commit.txt" ] && [ -n "${DEPLOY_CMD:-}" ]; then
-    git checkout "$(cat "$BACKUP/prev_git_commit.txt")" && eval "${DEPLOY_CMD},_APPLY=false" && eval "$DEPLOY_CMD"
+    if git checkout "$(cat "$BACKUP/prev_git_commit.txt")"; then
+      eval "${DEPLOY_CMD},_APPLY=false" && eval "$DEPLOY_CMD"
+    else
+      echo "❌ 切回旧版本失败，请不要继续，把上面的报错截图发给我方。"
+    fi
   else
     echo "❌ 找不到回滚点或部署命令，请联系我方。"
   fi
@@ -254,7 +273,11 @@ fi
   ```bash
   source ~/.cctv_patch_env && cd "$REPO_DIR"
   if [ -d "$BACKUP/prev_code/cctv_audit" ] && [ -n "${DEPLOY_CMD:-}" ]; then
-    rm -rf cctv_audit && cp -a "$BACKUP/prev_code"/. ./ && eval "${DEPLOY_CMD},_APPLY=false" && eval "$DEPLOY_CMD"
+    if rm -rf cctv_audit && cp -a --remove-destination "$BACKUP/prev_code"/. ./; then
+      eval "${DEPLOY_CMD},_APPLY=false" && eval "$DEPLOY_CMD"
+    else
+      echo "❌ 还原旧代码失败，请不要继续，把上面的报错截图发给我方。"
+    fi
   else
     echo "❌ 找不到旧代码备份或部署命令，请联系我方。"
   fi

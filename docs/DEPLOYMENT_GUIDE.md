@@ -310,7 +310,13 @@ source ~/.cctv_deploy_env
 eval "${DEPLOY_CMD},_APPLY=false"
 
 BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
-gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" | grep -E "Plan:|APPLY=false"
+# 云端日志在构建结束后可能晚几十秒才完整可读，这里最多等 3 分钟
+for i in $(seq 1 18); do
+  LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" 2>/dev/null)"
+  echo "$LOG_TXT" | grep -qE "APPLY=false: plan only|(^|: )ERROR:" && break
+  sleep 10
+done
+echo "$LOG_TXT" | grep -E "Plan:|APPLY=false" || echo "❌ 没找到预览摘要，请点开 Cloud Build 日志链接查看。"
 ```
 
 - 首次全新部署时，上面自动打印出的 `Plan:` 行应全部是 `to add`，且 **`0 to destroy`**，末尾显示 `APPLY=false: plan only, nothing was changed.`。
@@ -325,7 +331,13 @@ source ~/.cctv_deploy_env
 eval "$DEPLOY_CMD"
 
 BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
-gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" | grep -E "CONVERGED:|NOT CONVERGED"
+# 云端日志在构建结束后可能晚几十秒才完整可读，这里最多等 3 分钟
+for i in $(seq 1 18); do
+  LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" 2>/dev/null)"
+  echo "$LOG_TXT" | grep -qE "CONVERGED:|(^|: )ERROR:" && break
+  sleep 10
+done
+echo "$LOG_TXT" | grep -E "CONVERGED:|NOT CONVERGED" || echo "❌ 没找到核验结论，请点开 Cloud Build 日志链接查看。"
 ```
 
 - Agent Engine 首次创建约需 8–15 分钟，请耐心等待。
@@ -472,12 +484,24 @@ cd ~/cctv-audit-with-GE && source ~/.cctv_deploy_env
 # 1) 先预览并打印摘要（正常会看到更新 Cloud Run，以及替换 vertex_reasoning_engine 和 portal_service[0] 两个部署触发器）
 eval "${DEPLOY_CMD},_APPLY=false"
 BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
-gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" | grep -E "Plan:|APPLY=false"
+# 云端日志在构建结束后可能晚几十秒才完整可读，这里最多等 3 分钟
+for i in $(seq 1 18); do
+  LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" 2>/dev/null)"
+  echo "$LOG_TXT" | grep -qE "APPLY=false: plan only|(^|: )ERROR:" && break
+  sleep 10
+done
+echo "$LOG_TXT" | grep -E "Plan:|APPLY=false" || echo "❌ 没找到预览摘要，请点开 Cloud Build 日志链接查看。"
 
 # 2) 预览无误后正式更新，并确认打印出 CONVERGED: post-apply plan is empty.
 eval "$DEPLOY_CMD"
 BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
-gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" | grep -E "CONVERGED:|NOT CONVERGED"
+# 云端日志在构建结束后可能晚几十秒才完整可读，这里最多等 3 分钟
+for i in $(seq 1 18); do
+  LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" 2>/dev/null)"
+  echo "$LOG_TXT" | grep -qE "CONVERGED:|(^|: )ERROR:" && break
+  sleep 10
+done
+echo "$LOG_TXT" | grep -E "CONVERGED:|NOT CONVERGED" || echo "❌ 没找到核验结论，请点开 Cloud Build 日志链接查看。"
 ```
 
 #### B6. 【关键必看】代理商开户 / 跨组织项目的复核台登录放行（约 3 分钟）

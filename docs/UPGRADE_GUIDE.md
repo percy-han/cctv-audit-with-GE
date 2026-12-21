@@ -60,7 +60,7 @@ cd ~/cctv-audit-with-GE   # 如果当初放在别的目录名，请改成实际�
 ls -1 *.tfvars
 ```
 
-屏幕上除了模板 `example.tfvars` 外，会看到你们自己的配置文件（例如 `prod.tfvars`，那么环境名就是 `prod`）。
+屏幕上除了模板 `example.tfvars`、以及名字带 `.auto.tfvars` 的附加配置（如 `chat_webhook.auto.tfvars`，不用管）外，会看到你们自己的配置文件（例如 `prod.tfvars`，那么环境名就是 `prod`）。
 
 **1-2. 一键读取现有配置、备份文件并准备好工具**
 
@@ -136,7 +136,7 @@ ls -R "$BACKUP"
   mkdir -p "$BACKUP/prev_code" && cp -a . "$BACKUP/prev_code/"
   rm -rf /tmp/cctv-new && mkdir -p /tmp/cctv-new && unzip -q -o ~/<换成新版代码包文件名>.zip -d /tmp/cctv-new
   NEW_DIR="$(dirname "$(find /tmp/cctv-new -maxdepth 3 -name main.tf -not -path '*/bootstrap/*' | head -1)")"
-  cp -a "$NEW_DIR"/. ./
+  cp -a --remove-destination "$NEW_DIR"/. ./
   cp "$BACKUP/${ENV}.tfvars" "$BACKUP/${ENV}.gcs.tfbackend" ./
   cp "$BACKUP/bootstrap/${ENV}.tfvars" "$BACKUP/bootstrap/${ENV}.gcs.tfbackend" ./bootstrap/
   ```
@@ -280,7 +280,12 @@ eval "${DEPLOY_CMD},_APPLY=false"
 ```bash
 source ~/.cctv_upgrade_env
 BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
-LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION")"
+# 云端日志在构建结束后可能晚几十秒才完整可读，这里最多等 3 分钟
+for i in $(seq 1 18); do
+  LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" 2>/dev/null)"
+  echo "$LOG_TXT" | grep -qE "APPLY=false: plan only|(^|: )ERROR:" && break
+  sleep 10
+done
 echo "$LOG_TXT" | grep -E '# .* (will be|must be)|Plan:|APPLY=false' || true
 
 DANGER_LINES="$(echo "$LOG_TXT" | grep -E '# .*(stack_teardown|google_storage_bucket\.).*(destroyed|replaced)' || true)"
@@ -311,7 +316,13 @@ eval "$DEPLOY_CMD"
 
 # 自动拉取本次构建末尾核验结论（必须看到 CONVERGED: post-apply plan is empty.）
 BUILD_ID="$(gcloud builds list --project="$PROJECT_ID" --region="$REGION" --limit=1 --format='value(id)')"
-gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" | grep -E "CONVERGED:|NOT CONVERGED"
+# 云端日志在构建结束后可能晚几十秒才完整可读，这里最多等 3 分钟
+for i in $(seq 1 18); do
+  LOG_TXT="$(gcloud builds log "$BUILD_ID" --project="$PROJECT_ID" --region="$REGION" 2>/dev/null)"
+  echo "$LOG_TXT" | grep -qE "CONVERGED:|(^|: )ERROR:" && break
+  sleep 10
+done
+echo "$LOG_TXT" | grep -E "CONVERGED:|NOT CONVERGED" || echo "❌ 没找到核验结论，请点开 Cloud Build 日志链接查看。"
 ```
 
 - 更新 Agent Engine 约需 8–12 分钟，期间终端同样显示 `Waiting for build to complete.` 静默等待（就算浏览器断开了，任务也在 Google Cloud 后台继续运行，可在控制台 **Cloud Build → 历史记录** 查看）。
@@ -411,7 +422,7 @@ echo "🏠 统一门户首页网址：$(terraform output -raw portal_url)/portal
      ```bash
      cd ~/cctv-audit-with-GE
      source ~/.cctv_upgrade_env
-     # 用 Git 拉代码的执行 git checkout；用离线包的改为 cp -a "$BACKUP/prev_code"/. ./
+     # 用 Git 拉代码的执行 git checkout；用离线包的改为 rm -rf cctv_audit && cp -a --remove-destination "$BACKUP/prev_code"/. ./
      git checkout "$(cat "$BACKUP/prev_git_commit.txt")"
      cp "$BACKUP/${ENV}.tfvars" "${ENV}.tfvars"
      eval "${DEPLOY_CMD},_APPLY=false"   # 先预览确认无误
