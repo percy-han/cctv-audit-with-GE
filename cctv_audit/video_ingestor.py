@@ -15,12 +15,13 @@ import re
 import shutil
 from pathlib import Path
 from typing import List, Optional, Protocol
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from pydantic import BaseModel, Field
 
 from .config import config
 from .gcs_uri import normalize_gcs_target  # noqa: F401  (re-exported; gcp.py imports this module)
+from .link_text import clean_pasted_link
 
 logger = logging.getLogger("cctv_audit.video_ingestor")
 
@@ -91,13 +92,31 @@ class DriveMetadataReaderProtocol(Protocol):
     async def download_video_to_path(self, file_id: str, dest_path: Path) -> Path: ...
 
 
+# Google Drive file / folder IDs only ever use these characters.
+_DRIVE_ID_CHARS_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _drive_id_prefix(segment: str) -> str:
+    """Leading Drive-ID characters of `segment` ('' if none).
+
+    Cuts whatever a chat client glued to the ID: GE smart-chip titles (`:1-Bau Cat]`), trailing
+    punctuation (`，` `。` `)` `` ` ``), or a percent-encoded `_` / `-` (decoded first).
+    """
+    match = _DRIVE_ID_CHARS_RE.match(unquote(segment))
+    return match.group(0) if match else ""
+
+
 def extract_drive_id(url_or_id: str) -> str:
     """Extracts a Google Drive Folder ID or File ID using standard `urllib.parse`.
 
     GCS targets (`gs://...`, Console Storage / storage URLs) come back as canonical
     `gs://bucket[/prefix]` strings and are routed to `GcsStorageGateway` downstream.
+
+    The input is first cleaned by `clean_pasted_link`: invisible characters are dropped, Markdown
+    escapes added by the Gemini Enterprise composer are undone (`\\_` -> `_`), and surrounding
+    backticks / quotes are stripped.
     """
-    raw = (url_or_id or "").strip()
+    raw = clean_pasted_link(url_or_id)
     if not raw:
         raise ValueError("Google Drive link or GCS URI cannot be empty")
 
@@ -106,19 +125,21 @@ def extract_drive_id(url_or_id: str) -> str:
         return gcs_target
 
     if "://" not in raw and "/" not in raw:
-        return raw
+        return _drive_id_prefix(raw) or raw
 
     parsed = urlparse(raw)
     path_parts = [p for p in parsed.path.split("/") if p]
     for idx, part in enumerate(path_parts):
         if part in ("folders", "d") and idx + 1 < len(path_parts):
-            candidate = re.split(r"[:\]\s]", path_parts[idx + 1], maxsplit=1)[0]
+            candidate = _drive_id_prefix(path_parts[idx + 1])
             if candidate:
                 return candidate
 
     qs = parse_qs(parsed.query)
     if "id" in qs and qs["id"]:
-        return re.split(r"[:\]\s]", qs["id"][0], maxsplit=1)[0]
+        candidate = _drive_id_prefix(qs["id"][0])
+        if candidate:
+            return candidate
 
     raise ValueError(f"Could not parse a valid Google Drive ID or GCS URI from link: {raw}")
 

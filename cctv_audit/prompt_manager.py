@@ -1871,7 +1871,11 @@ _FALSY_ENABLED_TOKENS = frozenset(
 
 
 def _extract_scheduled_folder_id(raw_url: str) -> str:
-    text = (raw_url or "").strip()
+    from .link_text import strip_invisible_chars
+
+    # Drop invisible characters a copy-paste may carry into the cell (they would split the ID).
+    # Sheets never Markdown-escapes, so backslashes are left untouched here.
+    text = strip_invisible_chars(raw_url or "").strip()
     if not text or "/file/d/" in text:
         return ""
     from .gcs_gateway import normalize_gcs_target

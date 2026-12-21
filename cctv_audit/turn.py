@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from .config import config
 from .gcp import generate_content_with_retry
+from .link_text import canonical_link_text
 from .prompt_manager import TAB4_SPOT_CHECK_TITLE
 
 logger = logging.getLogger("cctv_audit.turn")
@@ -176,10 +177,18 @@ def verify_url_verbatim(decision: TurnDecision, raw_conversation_text: str) -> T
 
     If the model returned a `drive_url` that does not literally appear in `raw_conversation_text`,
     reject it into `TurnAction.UNCLEAR` so we never audit a hallucinated folder.
+
+    Both sides are compared after `canonical_link_text` too, so the router echoing the link with
+    Gemini Enterprise's Markdown escapes undone (`\\_` -> `_`) or without an invisible character
+    still counts as verbatim; any other difference is rejected as before.
     """
     if decision.action == TurnAction.INSPECT:
         candidate = (decision.drive_url or "").strip()
-        if not candidate or candidate not in raw_conversation_text:
+        canonical_candidate = canonical_link_text(candidate).strip()
+        if not candidate or not canonical_candidate or (
+            candidate not in raw_conversation_text
+            and canonical_candidate not in canonical_link_text(raw_conversation_text)
+        ):
             agent_handle = f"@{config.agent_display_name}"
             return TurnDecision(
                 action=TurnAction.UNCLEAR,

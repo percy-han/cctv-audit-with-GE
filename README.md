@@ -6,6 +6,7 @@
 | :--- | :--- | :--- |
 | **全新环境从零快速部署**（新 GCP 项目或新环境前缀） | 👉 **[`docs/DEPLOYMENT_GUIDE.md`](docs/DEPLOYMENT_GUIDE.md)**（从上到下顺序复制命令即可） | 约 35–45 分钟 |
 | **10 月底 v1.x 老环境平滑升级到 v2.0**（含统一门户首页、v2 规则等） | 👉 **[`docs/UPGRADE_GUIDE.md`](docs/UPGRADE_GUIDE.md)**（零停机，历史报告、登录配置、定时任务 100% 保留） | 约 25 分钟 |
+| **已是 v2.0，安装小版本补丁**（如 2026-12-21 GE 链接自动纠错：文件夹 ID 带 `_` 不再报找不到文件夹） | 👉 **[`docs/PATCH_GUIDE.md`](docs/PATCH_GUIDE.md)**（只换后台程序，不动总控表和配置，零停机） | 约 15–20 分钟 |
 | **督导与业务团队日常使用**（发起稽核、定时巡检、复核台、黄金集测评） | 👉 **[`docs/DEPLOYMENT_GUIDE.md §4 业务团队使用手册`](docs/DEPLOYMENT_GUIDE.md#4-业务团队使用手册)** | 即查即用 |
 
 ---
@@ -153,6 +154,7 @@ flowchart TD
 | :--- | :--- |
 | [`docs/DEPLOYMENT_GUIDE.md`](docs/DEPLOYMENT_GUIDE.md) | **【全新部署与日常运维】客户快速部署与业务操作完整手册**（一次填好变量、全程复制命令、含代理商跨组织登录实操） |
 | [`docs/UPGRADE_GUIDE.md`](docs/UPGRADE_GUIDE.md) | **【存量环境平滑升级】v1.x -> v2.0 无损升级手册**（自动读取现有配置、Cloud Build 预览与部署、在线 SOP 总控表一键无损升级、回滚方案） |
+| [`docs/PATCH_GUIDE.md`](docs/PATCH_GUIDE.md) | **【v2.0 小版本补丁】只换后台程序的补丁升级手册**（本次：2026-12-21 GE 链接自动纠错；预览 → 部署 → GE 验收 → 回滚） |
 | `bootstrap/` | 一次性初始化 Terraform（项目 Owner 执行）：创建 `<p>-deployer` 与 `<p>-worker` 服务账号、Artifact Registry 镜像仓库、开启基础 API 并自动绑定托管服务代理权限 |
 | `main.tf` / `example.tfvars` | 主体基础设施 Terraform：Staging/Workspace 双存储桶、`<p>-worker` 服务与 `<p>-worker-job` 作业、`<p>-portal` 统一门户与复核台、Cloud Scheduler 看门狗与定时刻度、Agent Engine 与 GE 应用注册 |
 | `cloudbuild.yaml` + `deploy/` | 自动化部署流水线：构建容器镜像 $\rightarrow$ `terraform plan/apply` $\rightarrow$ GE 登录方式与 License 预检（`check-ge-prereqs`）$\rightarrow$ 部署 ReasoningEngine 并绑定 GE Agent |

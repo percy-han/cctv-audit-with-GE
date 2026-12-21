@@ -608,7 +608,8 @@ def _classify_write_error(exc: BaseException, folder_id: str) -> BaseException:
     if status == 404:
         return WorkspaceAccessError(
             f"Folder `{folder_id}` not found, or `{who}` does not have access: "
-            f"please share the folder in Google Drive with `{who}` as 'Editor'"
+            f"please check that the folder link is complete with no extra characters, "
+            f"and share the folder in Google Drive with `{who}` as 'Editor'"
         )
     if status == 403 and "insufficient" in _http_error_text(exc).lower():
         return WorkspaceAccessError(

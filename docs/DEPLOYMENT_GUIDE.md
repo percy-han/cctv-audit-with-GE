@@ -694,6 +694,7 @@ echo "🏠 统一门户首页地址：$(terraform output -raw portal_url)/portal
 ### 5.1 后续版本升级
 
 - **从 10 月底 v1.x 升级到 v2.0**：请严格按 [`UPGRADE_GUIDE.md`](UPGRADE_GUIDE.md) 执行（包含在线总控表无损升级）。
+- **已是 v2.0，安装小版本补丁**（如 2026-12-21 GE 链接自动纠错补丁）：请按 [`PATCH_GUIDE.md`](PATCH_GUIDE.md) 执行（自动读取配置、预览自检、GE 验收和回滚都在里面）。
 - **日常小版本代码更新**（不涉及总控表结构变更时）：
   ```bash
   cd ~/cctv-audit-with-GE && source ~/.cctv_deploy_env
