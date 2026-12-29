@@ -230,7 +230,7 @@ def test_portal_zero_mangqu_daihe_grep_amber_section_two_line_cards_open_report_
     assert [len(r) for r in tab1] == [11, 11]
     assert tab1[0][7].endswith("📍 Clip 00:03 (Source 00:05 · 12s)")
     assert tab1[1][7].endswith("📍 Full 5m Source Video (Action @00:18)")
-    assert tab2[0][3] == 300.0 and tab2[0][12] == 1.25
+    assert tab2[0][3] == 300.0 and tab2[0][12] == 1250
 
     async def _payload() -> dict:
         store = UserScopedJobStore(state_dir=tmp_path / "jobs", gcs_bucket="")

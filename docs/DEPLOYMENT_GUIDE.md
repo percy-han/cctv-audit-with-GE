@@ -699,9 +699,15 @@ echo "🏠 统一门户首页地址：$(terraform output -raw portal_url)/portal
 
 ### 4.6 零停机切换模型或 SOP 规则版本（`Tab0_Version_Control`）
 
-在总控表 `Tab0_Version_Control` 修改 B 列下拉框，**最多 5 分钟后所有新任务自动按新配置运行，无需重新部署代码**：
+在总控表 `Tab0_Version_Control` 修改 B 列的值，**最多 5 分钟后所有新任务自动按新配置运行，无需重新部署代码**：
 - `Active_Prompt_Version`：当前生效的 SOP 规则页签名（默认 `Prompt_v1.0_Standard`）。迭代新规则时建议写在 `Prompt_v1.1_Standard`，先用 4.5 测评或 4.3 抽检验证满意后再切过来；想回滚只需切回原页签名。
 - `Active_Model_Version` / `Fallback_Model_Version`：主用与备用模型（生产推荐保持 `gemini-3.8-flash`）。
+- `Second_Check_Model`（默认 `OFF`）：填 `gemini-4-argon` 即打开 AI 复查。每条违规上报前再单独看一遍，看不清或不符的转「待人工确认」并写明原因。复查失败时保留原判断并注明。费用随违规条数增加：在 8 段 5 分钟测试视频上，连同 `Face_Contact_List` 一起打开，平均每段从约 \$0.70 涨到约 \$1.07，违规多的一段到 \$1.66（按列表价估算，仅供参考）。
+- `Face_Contact_List`（默认 `OFF`）：填 `ON` 后，AI 会多列一张手碰脸清单，交给复查判断。必须和 `Second_Check_Model` 一起打开。
+- `Never_Report_Items`（默认空）：不上报的规则或子项，多个用逗号隔开。例如 `C4:LEANING` 不报靠吧台，`C8` 不报整条 C8。一条违规同时涉及其他问题时仍会上报。
+- `System_Prompt_Version`（默认 `bundled`）：使用哪个版本的提示词，见 4.8。
+
+填错时，报告的账单页签会出现 `⚠️` 提示，该项按关闭处理，不影响其他检查。
 
 ### 4.7 跨国门店差异化豁免（`Tab5_Country_Overrides`）
 
@@ -710,6 +716,30 @@ echo "🏠 统一门户首页地址：$(terraform output -raw portal_url)/portal
 - `Exempt_Items`：填 `MASK`（豁免口罩）、`GLOVES`（豁免手套，且徒手接触即食食材从红线自动降为一般项）；
 - `Disabled_Rule_IDs`：该国完全不检查的规则号（逗号分隔，可留空）；
 - `Enabled`：默认 `PAUSED`（不生效），改为 **`ENABLED`** 后 5 分钟内生效。交叉污染等食品安全零容忍红线不会被豁免。
+- `Zone_Keywords`（可选）：只对名字里带这些词的文件夹生效，用于前台豁免，例如 `FrontBar, 前台`。大小写、空格和下划线都不影响识别。
+
+**前台豁免怎么用：**
+1. 前台摄像头的视频单独放一个文件夹，名字里带上约定的词，例如 `KL01_FrontBar`。不要和后厨视频放在一起，因为**这个文件夹（以及它下面的子文件夹）里所有视频的该项动作都会被豁免**。
+2. 在 `Tab5` 加一行：`Country_Code` 填 `ALL`（所有国家）或某个国家代码，`Exempt_Items` 填要豁免的项目，`Zone_Keywords` 填 `FrontBar`，`Enabled` 改为 `ENABLED`。
+
+| 门店文件夹 | 国家行：MY 豁免手套 | 前台行：ALL 豁免口罩 | 实际豁免 |
+| :--- | :---: | :---: | :--- |
+| `Malaysia/KL01` | 生效 | 不生效 | 手套 |
+| `Malaysia/KL01_FrontBar` | 生效 | 生效 | 手套和口罩（叠加） |
+| `Thailand/BKK_FrontBar` | 不生效 | 生效 | 口罩 |
+
+多行同时命中时只会叠加，不会互相取消。豁免五步洗手（`Disabled_Rule_IDs` 填 `A3`）后，「碰过脏东西后没洗手」（`A2`）仍然照常检查。
+
+### 4.8 修改提示词（`System_Prompt_Version`）
+
+**SOP 规则在总控表里改；其他提示词在存储桶里改，都不用重新部署。**
+
+1. 打开存储桶 `gs://<工作区存储桶>/prompts/_factory/`，里面是当前内置的提示词，每次升级会自动更新，仅供参考。
+2. 新建一个文件夹，例如 `prompts/v2/`，把要改的文件复制进去修改。没有放进去的文件会自动使用内置版本。
+3. 在 `Tab0` 把 `System_Prompt_Version` 改成 `v2`，最多 5 分钟后对新任务生效。
+4. 想回滚，把这一格改回 `bundled` 或上一个版本名。
+
+文件为空、格式错误或缺少 `{...}` 占位符时，这个版本不会被采用，系统继续使用上一个可用版本，并在报告里注明原因。改完建议先用 4.5 的测评对比一次，再切到线上。
 
 ---
 
@@ -718,7 +748,7 @@ echo "🏠 统一门户首页地址：$(terraform output -raw portal_url)/portal
 ### 5.1 后续版本升级
 
 - **从 10 月底 v1.x 升级到 v2.0**：请严格按 [`UPGRADE_GUIDE.md`](UPGRADE_GUIDE.md) 执行（包含在线总控表无损升级）。
-- **已是 v2.0，安装小版本补丁**（如 2026-12-21 GE 链接自动纠错补丁）：请按 [`PATCH_GUIDE.md`](PATCH_GUIDE.md) 执行（自动读取配置、预览自检、GE 验收和回滚都在里面）。
+- **已是 v2.0，升级到 v2.1**：请按 [`PATCH_GUIDE.md`](PATCH_GUIDE.md) 执行（自动读取配置、预览自检、GE 验收和回滚都在里面）。
 - **日常小版本代码更新**（不涉及总控表结构变更时）：
   ```bash
   cd ~/cctv-audit-with-GE && source ~/.cctv_deploy_env
@@ -763,7 +793,7 @@ gcloud logging read "resource.type=\"cloud_run_job\" AND resource.labels.job_nam
 
 ### 5.5 费用与配额管理
 
-- **单店账单透明可查**：每张门店报告表的第 2 个页签 `Tab2_Token_Ledger` 记录了每次分析的真实输入/输出 Token 数与参考估算金额（默认按输入 \$0.75 / 输出 \$3.75 每百万 Token 估算，仅作报表参考，实际费用以 GCP 账单为准）。
+- **单店账单透明可查**：每张门店报告表的第 2 个页签 `Tab2_Token_Ledger` 记录了每次分析的真实输入/输出 Token 数与参考估算金额（默认按输入 \$1.50 / 输出 \$7.50 每百万 Token 估算，仅作报表参考，实际费用以 GCP 账单为准）。
 - **并发与配额**：单个稽核实例规格为 4 vCPU / 16 GiB，定时巡检全局默认最多同时跑 20 家门店（可通过 `scheduled_max_concurrent_stores_total` 调整）。若门店规模扩大到 60–100 家，请提前确认 `$REGION` 区域的 Cloud Run CPU 配额充裕；遇到大模型瞬时限流（429）系统会自动退避重试。
 
 ### 5.6 彻底下线与清理整套环境（谨慎操作）

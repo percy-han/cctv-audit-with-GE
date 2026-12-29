@@ -26,14 +26,16 @@ import shutil
 import time
 import unicodedata
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 import json
 from typing import Any, List, Literal, Optional, Sequence
 
 from google.genai import types
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, create_model, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
+from . import prompt_store
 from .config import config
 from .gcp import (
     AGENTIC_NOT_ENABLED_MARKER,
@@ -43,6 +45,7 @@ from .gcp import (
 )
 from .gcs_gateway import build_source_video_url
 from .prompt_manager import PromptModelConfig
+from .prompt_store import bundled_pack, fill
 from .video_ingestor import VideoSliceSegment
 
 logger = logging.getLogger("cctv_audit.agentic_auditor")
@@ -267,6 +270,9 @@ class Finding(BaseModel):
     clip_fallback_reason: SkipJsonSchema[str] = Field(default="")
     clip_truncated_reason: SkipJsonSchema[str] = Field(default="")
     country_review_hint: SkipJsonSchema[str] = Field(default="")
+    # v2.1 second check: "" = not asked, else SUPPORTED / CONTRADICTED / NOT_VISIBLE / NOT_CHECKED.
+    second_check_verdict: SkipJsonSchema[str] = Field(default="")
+    second_check_reason: SkipJsonSchema[str] = Field(default="")
 
     @model_validator(mode="before")
     @classmethod
@@ -514,6 +520,38 @@ def apply_country_override_to_findings(findings: Sequence[Finding], profile: Any
                 )
         out.append(f)
     return out
+
+
+def apply_sheet_policy_to_findings(findings: Sequence[Finding], prompt_cfg: Any) -> List[Finding]:
+    """Makes the Master SOP Sheet the last word on every violation row, whatever the model wrote:
+    - a rule whose Sheet severity (Col D) is `NORMAL` never yields a `RED_LINE` (a `RED_LINE` rule may
+      still yield `NORMAL`: its text grades single sub-clauses);
+    - an entry of Tab0 `Never_Report_Items` is dropped: `C8` = the whole rule, `C4:LEANING` = one
+      sub-clause of `_SUBCLAUSE_BUCKETS`, and only when the evidence matches no other sub-clause, so
+      "leaning while using a phone" stays.
+    """
+    normal_rules = {
+        _rule_key(r.rule_id)
+        for r in (getattr(prompt_cfg, "rules", None) or [])
+        if str(getattr(r, "severity", "") or "").strip().upper() == Severity.NORMAL.value
+    }
+    never = set(getattr(getattr(prompt_cfg, "switches", None), "never_report_items", None) or [])
+    if not normal_rules and not never:
+        return list(findings)
+    out: List[Finding] = []
+    for f in findings:
+        if f.status != Status.VIOLATION:
+            out.append(f)
+            continue
+        key = _rule_key(f.rule_id)
+        if key in never or (never and f"{key}:{_subclause_bucket(f, key) or ''}" in never):
+            logger.info("Never_Report_Items: dropped %s finding @ %s", f.rule_id, f.timestamp_in_clip)
+            continue
+        if key in normal_rules and f.severity == Severity.RED_LINE:
+            f = f.model_copy(update={"severity": Severity.NORMAL})
+        out.append(f)
+    return out
+
 
 # Same slice = one model call. The only duplicate a single call produces is the same finding written
 # twice, so a same-slice merge needs the same evidence text (after `_normalise_evidence_text`) within
@@ -885,6 +923,14 @@ _SUBCLAUSE_BUCKETS: dict[str, tuple[tuple[str, "re.Pattern[str]"], ...]] = {
         ("POUR_OUT", _rx(r"foam|pulp|not\s+(?:completely|fully)\s+poured|poured\s+out\s+(?:in)?completely|残留|泡沫")),
     ),
 }
+
+
+def never_report_entry_is_known(entry: str) -> bool:
+    """Whether a `Never_Report_Items` entry (`C8` / `C4:LEANING`) can ever match a finding."""
+    rule, _, label = entry.partition(":")
+    return not label or label in {name for name, _pattern in _SUBCLAUSE_BUCKETS.get(rule, ())}
+
+
 # Rules whose only time-mergeable sub-clause is a structured `sub_item` (all others are per-occurrence).
 _SUB_ITEM_ONLY_MERGE_RULES: dict[str, frozenset[str]] = {"C1": frozenset({"RTE_BAREHAND"})}
 # Equipment/environment-only rules: rows without any staff tag may still merge (same machine state).
@@ -1369,6 +1415,48 @@ class WindowResult(BaseModel):
     )
 
 
+class FaceContact(BaseModel):
+    """One hand-to-face contact listed by the first pass (observation only, `face_contacts.md`)."""
+
+    person: str = Field(default="", description="Cataloged Staff_ID")
+    what_touched: Literal["NOSE", "MOUTH_OR_CHIN", "WHOLE_FACE", "GLASSES", "MASK", "CAP_OR_HAIR", "EAR"]
+    with_what: Literal["BARE_HAND", "GLOVED_HAND", "TISSUE_OR_PAPER", "SLEEVE_OR_UNIFORM", "CUP_OR_FOOD", "PHONE"]
+    start_sec: float = Field(description="Seconds from the start of this clip")
+    end_sec: float = Field(description="Seconds from the start of this clip")
+    clearly_visible: bool = True
+
+
+def face_contacts_wanted(prompt_cfg: Any) -> bool:
+    """Tab0 asks for the hand-to-face list, the second check that judges it is on, and rule A2 (the only
+    rule such a contact can end up under) applies to this store and run."""
+    switches = getattr(prompt_cfg, "switches", None)
+    if switches is None or not getattr(switches, "face_contacts_active", False):
+        return False
+    rules = {_rule_key(r.rule_id) for r in (getattr(prompt_cfg, "rules", None) or [])}
+    return "A2" in rules and "A2" not in (getattr(switches, "never_report_items", None) or [])
+
+
+@lru_cache(maxsize=1)
+def window_result_with_face_contacts() -> type[BaseModel]:
+    """`WindowResult` plus `face_contacts`, asked for right after `people` (the list is made before any
+    rule is judged). The normal schema never mentions it."""
+    fields: dict[str, Any] = {}
+    for name, info in WindowResult.model_fields.items():
+        fields[name] = (info.annotation, info)
+        if name == "people":
+            fields["face_contacts"] = (
+                List[FaceContact],
+                Field(
+                    default_factory=list,
+                    description=(
+                        "Step 1b neutral list of EVERY hand/tissue/sleeve contact with a person's own head or face, "
+                        "whatever the duration. Observation only, no compliance judgement."
+                    ),
+                ),
+            )
+    return create_model("WindowResult", **fields)
+
+
 SOPFinding = Finding
 WindowAuditPayload = WindowResult
 SegmentAuditOutput = WindowResult
@@ -1395,6 +1483,8 @@ class TokenLedgerRow(BaseModel):
     # F-15: split counts (formal CONFIRMED+SUSPECTED vs UNVERIFIED); `flagged_events_count` kept for Tab2 compat.
     formal_violations_count: int = 0
     unverified_events_count: int = 0
+    # "second_check" for the extra row of the second check (own model and price; not a video of its own).
+    row_kind: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -1736,6 +1826,8 @@ def supersede_prior_unverified(
         for idx, p in enumerate(remaining):
             if p.disposition != Disposition.UNVERIFIED or _rule_key(p.rule_id) != rule:
                 continue
+            if p.second_check_verdict:
+                continue  # sent to manual review on its own footage, not cut off by the end of the clip
             gap = _osd_gap_sec(p.on_screen_clock, clock)
             if gap is not None and gap > osd_window_sec:
                 continue
@@ -2209,11 +2301,11 @@ async def extract_evidence_clip(
     return True
 
 
-def _parse_window_result_or_repair(raw_text: str) -> WindowResult:
+def _parse_window_result_or_repair(raw_text: str, schema: Any = WindowResult) -> Any:
     """Parses `WindowResult` JSON and gracefully salvages complete findings if output was truncated at token limit."""
     cleaned = (raw_text or "").strip()
     try:
-        return WindowResult.model_validate_json(cleaned)
+        return schema.model_validate_json(cleaned)
     except Exception as first_err:
         m = re.search(r'"findings"\s*:\s*\[', cleaned)
         findings_idx = m.start() if m else -1
@@ -2223,7 +2315,7 @@ def _parse_window_result_or_repair(raw_text: str) -> WindowResult:
             while pos > findings_idx:
                 candidate = cleaned[: pos + 1].rstrip().rstrip(",") + "]}"
                 try:
-                    salvaged = WindowResult.model_validate_json(candidate)
+                    salvaged = schema.model_validate_json(candidate)
                     logger.warning(
                         "Salvaged %d complete findings from truncated WindowResult JSON response.",
                         len(salvaged.findings),
@@ -2406,23 +2498,19 @@ class AgenticAuditor:
         _summary_text, prior_unclosed_states, prior_end_osd = _parse_carryover_block(
             prior_carryover_summary
         )
+        pack = getattr(prompt_cfg, "prompt_pack", None) or bundled_pack()
         relay_prefix = (
-            f"[Prior Segment Unclosed State Carryover Summary (First verify whether the first-frame OSD clock in the video corner—usually top-left or top-right—is continuous with the prior segment's ending OSD clock; if same camera angle and continuous within <=5 min, continue tracking timers and states; if across different time periods or camera angles, ignore)]: {prior_carryover_summary}\n\n"
+            fill(pack.text(prompt_store.CARRYOVER_PREFIX), prior_carryover_summary=prior_carryover_summary)
             if prior_carryover_summary
             else ""
         )
-        user_prompt = (
-            f"{relay_prefix}Strictly follow the system instruction to perform a high-recall SOP compliance audit "
-            f"on this store CCTV video segment ({segment.source_filename} "
-            f"Slice #{segment.segment_index}, offset {int(segment.start_offset_sec)}s~{int(segment.end_offset_sec)}s), "
-            f"and output strictly in the JSON Schema field order in English:\n"
-            f"1. First exhaustively catalog all individuals in `people`, then output an independent complete event trajectory for each person in `person_trajectories` (event-driven + merged heartbeats for routine spans) to prevent attention masking when multiple staff are on screen;\n"
-            f"2. In `self_check_notes`, complete `# Step 4: Missed-Detection Self-Audit` item by item against each person's trajectory (especially same-second multi-person rescan and transient micro-action rescan);\n"
-            f"3. In `findings`, output all violation/suspected/unverified records combined from the primary scan and Step 4 self-audit (strictly enforcing one-action-one-record and multi-dimensional orthogonal row splitting; never merge or swallow companion violations);\n"
-            f"4. In `carryover_state_summary`, attach the end-of-slice OSD clock timestamp and all unclosed cross-slice tracking states or timer start points.\n"
-            f"5. Before any carryover field, inspect the last 10 seconds of this clip in `end_of_clip_verification`; list prior states closed in this clip in `resolved_prior_states`, "
-            f"and only states still open at clip end in `unclosed_states`. Never report a violation solely from prior carryover text without visual evidence in this clip; "
-            f"a persistent static state already reported upstream is reported only once (first segment where it occurred)."
+        user_prompt = fill(
+            pack.text(prompt_store.SEGMENT_TASK),
+            carryover_prefix=relay_prefix,
+            source_filename=segment.source_filename,
+            segment_index=segment.segment_index,
+            start_sec=int(segment.start_offset_sec),
+            end_sec=int(segment.end_offset_sec),
         )
 
         model_name = prompt_cfg.active_model_version
@@ -2431,10 +2519,11 @@ class AgenticAuditor:
         sent_agentic = wants_agentic_video(model_name)
         video_part = build_video_part(segment, model_name)
 
+        result_schema = window_result_with_face_contacts() if face_contacts_wanted(prompt_cfg) else WindowResult
         gen_config = types.GenerateContentConfig(
             system_instruction=prompt_cfg.system_instruction,
             response_mime_type="application/json",
-            response_schema=WindowResult,
+            response_schema=result_schema,
             temperature=0.0,
             max_output_tokens=24576,
         )
@@ -2552,7 +2641,7 @@ class AgenticAuditor:
         parsed: WindowResult = (
             response.parsed
             if getattr(response, "parsed", None) is not None
-            else _parse_window_result_or_repair(response.text or "")
+            else _parse_window_result_or_repair(response.text or "", result_schema)
         )
 
         if prior_unclosed_states and not osd_clocks_contiguous(
@@ -2584,6 +2673,7 @@ class AgenticAuditor:
         if isinstance(_cfg_cc, str) and _cfg_cc.strip():
             # M4 (design §4.3): structured country override after sanitise(), before clips & dedup.
             reconciled_findings = apply_country_override_to_findings(reconciled_findings, prompt_cfg)
+        reconciled_findings = apply_sheet_policy_to_findings(reconciled_findings, prompt_cfg)
         if any(filter_stats.model_dump().values()):
             logger.info(
                 "Carryover filters on %s seg #%d: %s",
@@ -2607,9 +2697,11 @@ class AgenticAuditor:
         # Optional Sheet Col J `merge_window_sec`: fold same-person / same-subtype repeats of this
         # slice BEFORE any clip is cut, so one consolidated event yields ONE continuous clip
         # `[first onset - 3s, last end + 3s]` (60s cap) here and in `AuditService._cut_one_clip`.
-        anchored_findings = consolidate_intra_video_findings(
-            anchored_findings, rule_merge_window_map(getattr(prompt_cfg, "rules", None) or [])
-        )
+        # With the second check on, repeats are folded after it (each occurrence must be checked on its own).
+        if not getattr(getattr(prompt_cfg, "switches", None), "second_check_model", ""):
+            anchored_findings = consolidate_intra_video_findings(
+                anchored_findings, rule_merge_window_map(getattr(prompt_cfg, "rules", None) or [])
+            )
         for clean_f in anchored_findings:
             if (
                 cut_evidence_clips

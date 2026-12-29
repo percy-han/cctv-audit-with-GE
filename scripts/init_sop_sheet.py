@@ -103,6 +103,7 @@ def build_master_sheet_payload() -> dict[str, Any]:
         SCHEDULED_RULE_HEADERS,
         SHEET_RULE_HEADER,
         TAB0_TITLE as PM_TAB0_TITLE,
+        TAB0_V21_ROWS,
         TAB2_SCHEDULED_TITLE,
         TAB3_EVAL_TITLE,
         TAB4_SPOT_CHECK_TITLE,
@@ -141,6 +142,7 @@ def build_master_sheet_payload() -> dict[str, Any]:
                         "Governed fallback model version when primary model probe fails",
                         "gemini-3.8-flash",
                     ],
+                    *[list(r) for r in TAB0_V21_ROWS],
                 ],
             },
             {
@@ -325,7 +327,7 @@ def allowed_column_widths(title: str) -> tuple[int, ...] | None:
     if title in (TAB0_TITLE, LEGACY_TAB0_TITLE) or title in LEGACY_PORTAL_LINKS_TITLES:
         return None
     if title in TAB5_COUNTRY_TITLES:
-        return (6,)
+        return (6, 7)  # Col G `Zone_Keywords` is optional
     if title in TAB2_TITLES or title in TAB3_TITLES:
         return (9, 10)
     # Rules tabs (Prompt_* / Tab4): 10 columns (optional Col J `merge_window_sec`) or legacy 9 columns.

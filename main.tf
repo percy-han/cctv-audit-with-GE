@@ -1044,6 +1044,19 @@ removed {
   }
 }
 
+# Reference copy of the built-in prompt files (`cctv_audit/prompts/default/`). To change a prompt, copy
+# files from here into a new folder gs://<workspace>/prompts/<version>/ and put <version> into
+# Tab0 `System_Prompt_Version`. `_factory` itself is refreshed by every deployment and cannot be selected
+# (version names start with a letter or digit), so an edit here is never picked up by mistake.
+resource "google_storage_bucket_object" "prompt_reference" {
+  for_each = setsubtract(fileset("${path.module}/cctv_audit/prompts/default", "*"), ["sop_rules.yaml"])
+  bucket   = google_storage_bucket.workspace_bucket.name
+  name     = "prompts/_factory/${each.value}"
+  source   = "${path.module}/cctv_audit/prompts/default/${each.value}"
+
+  content_type = "text/plain; charset=utf-8"
+}
+
 # 4c. Supervisor portal behind Cloud Run direct IAP (Round 86A).
 # The GA google provider (6.x) has no `iap_enabled` on google_cloud_run_v2_service, so a managed
 # service resource would let a later apply silently drop IAP. <p>-portal is therefore deployed

@@ -21,7 +21,7 @@ import logging
 from pathlib import Path
 import shutil
 import time
-from typing import Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 from .agentic_auditor import (
     CROSS_VIDEO_ADJACENT_OSD_SEC,
@@ -43,6 +43,7 @@ from .agentic_auditor import (
     compute_cross_video_fallback_window,
     compute_cross_video_stitch_window,
     compute_single_video_clip_window,
+    consolidate_intra_video_findings,
     max_clip_duration_for_rule,
     cut_continuous_clip,
     deduplicate_overlapping_findings,
@@ -70,7 +71,7 @@ from .prompt_manager import (
     TAB4_SPOT_CHECK_TITLE,
     apply_country_override_to_prompt_config,
     gcs_uri_ancestor_names,
-    resolve_country_override,
+    resolve_overrides,
 )
 from .gcs_uri import is_gcs_target
 from .video_ingestor import (
@@ -81,6 +82,7 @@ from .video_ingestor import (
     calculate_sliding_windows,
     extract_drive_id,
 )
+from .second_check import SecondChecker, SliceRef, second_check_model
 from .workspace_reporter import EVIDENCE_SUBFOLDER_NAME, WorkspaceReporter
 
 logger = logging.getLogger("cctv_audit.service")
@@ -255,11 +257,13 @@ class AuditService:
         prompt_manager: Optional[PromptManager] = None,
         auditor: Optional[AgenticAuditor] = None,
         reporter: Optional[WorkspaceReporter] = None,
+        second_checker: Optional[SecondChecker] = None,
     ) -> None:
         self.jobs = job_store or UserScopedJobStore()
         self.ingestor = ingestor or VideoIngestor()
         self.prompt_manager = prompt_manager or PromptManager()
         self.auditor = auditor or AgenticAuditor()
+        self.second_checker = second_checker or SecondChecker()
         self.reporter = reporter or WorkspaceReporter()
         self._background_tasks: Set[asyncio.Task] = set()
         self._warmup_tasks: Set[asyncio.Task] = set()
@@ -344,15 +348,12 @@ class AuditService:
         if not profiles or not any(getattr(p, "enabled", False) for p in profiles):
             return base_cfg
         names, boundary = await self._resolve_job_ancestry(job)
-        profile, matched = resolve_country_override(names, profiles)
-        note = ""
+        profile, matched, note = resolve_overrides(names, profiles)
         if profile is None:
-            if matched.startswith("CONFLICT_DEFAULT:"):
-                note = matched
-            elif boundary:
+            if not note and boundary:
                 note = "DEFAULT (ancestor boundary reached)"
             return apply_country_override_to_prompt_config(base_cfg, None, match_note=note)
-        if boundary:
+        if not note and boundary:
             note = "ancestor boundary reached"
         logger.info(
             "Job %s matched country profile %s via folder %r (ancestry=%s)",
@@ -867,7 +868,7 @@ class AuditService:
             update={
                 "completed_segments": dict(completed_map),
                 "total_tokens_used": sum(
-                    c.ledger_row.total_token_count for c in completed_map.values()
+                    c.total_tokens for c in completed_map.values()
                 ),
             }
         )
@@ -891,7 +892,7 @@ class AuditService:
             update={
                 "completed_segments": dict(completed_map),
                 "total_tokens_used": sum(
-                    c.ledger_row.total_token_count for c in completed_map.values()
+                    c.total_tokens for c in completed_map.values()
                 ),
             }
         )
@@ -907,14 +908,24 @@ class AuditService:
         prior_entry: Optional[_SliceEntry] = None,
     ) -> tuple[AuditJob, List[SegmentCheckpoint]]:
         """Store-report Plan A for one source video, while its source is still on local disk:
-        intra-video Filter 3 -> cross-slice dedup -> one formal Finding per rule -> ONE clip per row.
+        intra-video Filter 3 -> cross-slice dedup -> second check (v2.1, optional) -> one formal Finding
+        per rule -> ONE clip per row.
 
         Every slice keeps its own `unclosed_states` / `resolved_prior_states` / `ledger_row`; each final
         finding is stored on the slice it is anchored to (`segment_index`, else slice 0), and all slices
-        are persisted with `clips_completed=True, video_aggregated=True` in one save.
+        are persisted with `clips_completed=True, video_aggregated=True` in one save. With the second
+        check on, its result is persisted first (`second_checked=True`, together with the Filter 3 closure
+        of the previous video), so a crash while cutting clips repeats neither. A crash during the second
+        check itself repeats the questions of this one video.
         """
         video_item = clip_ctx.video_item
         ckpts = [completed_map[k] for k in video_keys]
+        rules = getattr(prompt_cfg, "rules", None) or []
+        if all(c.second_checked for c in ckpts):
+            return await self._aggregate_and_clip_video(
+                job, completed_map, clip_ctx, video_keys, rules, [f for c in ckpts for f in c.findings], {},
+                prior_closed=ckpts[0].prior_video_closed,
+            )
         entries = [_SliceEntry(video_item.filename, c) for c in ckpts]
         updates: Dict[str, SegmentCheckpoint] = {}
         prior_closed = False
@@ -940,19 +951,76 @@ class AuditService:
             logger.info(
                 "Job %s %s intra-video superseded_unverified_count=%d", job.job_id, video_item.filename, superseded
             )
-        rules = getattr(prompt_cfg, "rules", None) or []
+        second_check_on = bool(second_check_model(prompt_cfg))
         deduped = deduplicate_overlapping_findings(
             [f for e in entries for f in e.findings],
             overlap_window_sec=float(config.segment_overlap_sec),
-            rule_merge_windows=rule_merge_window_map(rules),
+            # Repeats are folded into one row only after each of them was checked on its own footage.
+            rule_merge_windows=None if second_check_on else rule_merge_window_map(rules),
         )
+        if second_check_on:
+            result = await self.second_checker.check_video(
+                audit_id=job.job_id,
+                folder_id=job.folder_id,
+                video_filename=video_item.filename,
+                findings=deduped,
+                slices={
+                    c.segment_index: SliceRef(
+                        uri=c.slice_gcs_uri,
+                        start_sec=c.slice_start_offset_sec,
+                        duration_sec=c.slice_duration_sec,
+                        wall_clock_start=c.calibrated_wall_clock_start,
+                    )
+                    for c in ckpts
+                },
+                face_contacts={c.segment_index: c.face_contacts for c in ckpts},
+                prompt_cfg=prompt_cfg,
+            )
+            deduped = consolidate_intra_video_findings(result.findings, rule_merge_window_map(rules))
+            by_seg = self._group_by_segment(ckpts, deduped)
+            for pos, (key, ckpt) in enumerate(zip(video_keys, ckpts)):
+                updates[key] = ckpt.model_copy(
+                    update={
+                        "findings": by_seg[ckpt.segment_index],
+                        "second_checked": True,
+                        "prior_video_closed": ckpt.prior_video_closed or (pos == 0 and prior_closed),
+                        "second_check_ledger_row": result.ledger_row if pos == 0 else None,
+                    }
+                )
+            job = await self._persist_segment_checkpoints(job, completed_map, updates)
+            updates = {}
+        return await self._aggregate_and_clip_video(
+            job, completed_map, clip_ctx, video_keys, rules, deduped, updates, prior_closed=prior_closed
+        )
+
+    @staticmethod
+    def _group_by_segment(
+        ckpts: Sequence[SegmentCheckpoint], findings: Sequence[Finding]
+    ) -> Dict[int, List[Finding]]:
+        by_seg: Dict[int, List[Finding]] = {c.segment_index: [] for c in ckpts}
+        first_seg = ckpts[0].segment_index
+        for f in findings:
+            by_seg[f.segment_index if f.segment_index in by_seg else first_seg].append(f)
+        return by_seg
+
+    async def _aggregate_and_clip_video(
+        self,
+        job: AuditJob,
+        completed_map: dict,
+        clip_ctx: _ClipContext,
+        video_keys: List[str],
+        rules: Sequence[Any],
+        deduped: List[Finding],
+        updates: Dict[str, SegmentCheckpoint],
+        *,
+        prior_closed: bool,
+    ) -> tuple[AuditJob, List[SegmentCheckpoint]]:
+        """Second half of `_postprocess_video_and_clip`: one row per rule, one clip per row, one save."""
+        ckpts = [completed_map[k] for k in video_keys]
         source_ok = clip_ctx.source_path is not None and Path(clip_ctx.source_path).exists()
         aggregated = aggregate_video_findings_by_rule(deduped, rules, reset_clips=source_ok)
 
-        by_seg: Dict[int, List[Finding]] = {c.segment_index: [] for c in ckpts}
-        first_seg = ckpts[0].segment_index
-        for f in aggregated:
-            by_seg[f.segment_index if f.segment_index in by_seg else first_seg].append(f)
+        by_seg = self._group_by_segment(ckpts, aggregated)
 
         new_ckpts: List[SegmentCheckpoint] = []
         prev_slice_ckpt: Optional[SegmentCheckpoint] = None
@@ -1012,15 +1080,16 @@ class AuditService:
         prev_slice_ckpt: Optional[SegmentCheckpoint],
     ) -> List[Finding]:
         """Cuts adaptive continuous evidence clips (§3.4.2 / §3.4.3) for one slice's FRAMEABLE findings,
-        uploads them and returns the enriched findings. UNVERIFIED rows always bind the full source
-        video (Module 4); any clip/upload failure falls back to the source video with a reason."""
+        uploads them and returns the enriched findings. UNVERIFIED rows bind the full source video
+        (Module 4), except those the second check sent to manual review: they get a short clip too. Any
+        clip/upload failure falls back to the source video with a reason."""
         video_item = ctx.video_item
         source_video_url = build_source_video_url(video_item.file_id)
         gateway = self.reporter._gateway
         out: List[Finding] = []
         for f_item in ckpt.findings:
             needs_clip = (
-                f_item.disposition in FRAMEABLE
+                (f_item.disposition in FRAMEABLE or (f_item.second_check_verdict and f_item.status == Status.VIOLATION))
                 and not f_item.clip_fallback_reason
                 and (not f_item.evidence_drive_url or f_item.evidence_drive_url == source_video_url)
                 and not f_item.evidence_clip_local_path
@@ -1395,6 +1464,7 @@ class AuditService:
                         slice_start_offset_sec=float(s_sec),
                         calibrated_wall_clock_start=getattr(win_res, "calibrated_wall_clock_start", "") or "",
                         clips_completed=False,
+                        face_contacts=list(getattr(win_res, "face_contacts", None) or []),
                     )
                     job = await self._persist_segment_checkpoint(job, completed_map, ckpt_key, ckpt)
                     carryover = _carryover_from_checkpoint(ckpt)
@@ -1427,6 +1497,7 @@ class AuditService:
                     entry = _SliceEntry(video_item.filename, c)
                     entry.intra_video_closed = intra_closed
                     slice_entries.append(entry)
+                ledger_rows.extend(c.second_check_ledger_row for c in video_ckpts if c.second_check_ledger_row)
                 prev_slice_ckpt = video_ckpts[-1] if video_ckpts else None
 
                 # Keep only a <=60s silent tail of this video for a cross-video stitch (F-24), then free
@@ -1552,7 +1623,7 @@ class AuditService:
                     "state": JobState.FAILED,
                     "completed_segments": dict(completed_map),
                     "total_tokens_used": sum(
-                        c.ledger_row.total_token_count for c in completed_map.values()
+                        c.total_tokens for c in completed_map.values()
                     ),
                     "error_message": str(exc),
                     "needs_operator_fix": needs_fix,

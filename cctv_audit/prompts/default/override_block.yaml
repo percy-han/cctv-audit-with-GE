@@ -1,0 +1,14 @@
+# Text told to the AI when a store folder matches rows of Tab5_Country_Overrides.
+# {profile} = matched row label, {folder} = matched folder name, {scope} = "this country" or "this store folder".
+header: '## [Active Country SOP Override Profile: {profile}]'
+intro: '> This store was matched to country profile `{profile}`'
+intro_folder: ' (folder `{folder}`)'
+intro_end: '. The items below OVERRIDE the global checklist for this run only:'
+mask: '- **Mask exemption**: wearing a face mask is NOT required in {scope}; never report a missing, lowered or improperly worn mask (if you still emit such a row it must carry `sub_item="MASK"`).'
+gloves: '- **Glove exemption**: routine glove wearing/changing is NOT required (`A4` glove rules are disabled; any glove-only row must carry `sub_item="GLOVE_WEAR"` or `sub_item="GLOVE_CHANGE"`).'
+bare_hand: '- **Bare-hand ready-to-eat contact**: grabbing ready-to-eat ingredients (ice cubes, sliced fruit, toppings) with bare hands is still reported, ALWAYS as `rule_id="C1"`, `sub_item="RTE_BAREHAND"`, `severity="NORMAL"`.'
+never_exempted: '- **Never exempted**: `A2` (post-contamination unwashed resumption / direct gloving after any of the 9 `A1` triggers) stays `RED_LINE`; mop/squeegee/grease-trap in food sinks, fingers inside cups, scoop stored in the ice bin, dropped tools reused, chemicals in food containers and stepping onto counters keep their global `RED_LINE` grading with `sub_item=""`.'
+disabled_rules: '- **Disabled rules for {scope}** (do NOT evaluate or report): {rule_ids}.'
+note: '- **Country note**: {note}'
+scan_mask: ' (Country profile {profile}: masks are exempt — do not report missing masks.)'
+scan_gloves: ' (Country profile {profile}: gloves are exempt — record bare-hand ready-to-eat contact as C1 RTE_BAREHAND NORMAL only.)'

@@ -66,6 +66,9 @@ def extract_run_resource_summary(job_docs: Sequence[dict[str, Any]]) -> dict[str
                 lrow = seg.get("ledger_row")
                 if isinstance(lrow, dict) and lrow:
                     job_rows.append(lrow)
+                extra = seg.get("second_check_ledger_row")
+                if isinstance(extra, dict) and extra:
+                    job_rows.append(extra)
         if not job_rows and isinstance(job.get("token_ledger"), list):
             for lrow in job["token_ledger"]:
                 if isinstance(lrow, dict) and lrow:
@@ -78,7 +81,7 @@ def extract_run_resource_summary(job_docs: Sequence[dict[str, Any]]) -> dict[str
         if not sop_version and row.get("prompt_version_used"):
             sop_version = str(row["prompt_version_used"]).strip()
 
-    clips_count = len(ledger_rows)
+    clips_count = sum(1 for r in ledger_rows if not r.get("row_kind"))
     prompt_tokens = sum(int(r.get("prompt_token_count") or 0) for r in ledger_rows)
     thoughts_tokens = sum(int(r.get("thoughts_token_count") or 0) for r in ledger_rows)
     candidates_tokens = sum(int(r.get("candidates_token_count") or 0) for r in ledger_rows)
@@ -97,7 +100,9 @@ def extract_run_resource_summary(job_docs: Sequence[dict[str, Any]]) -> dict[str
         p_tok = int(r.get("prompt_token_count") or 0)
         t_tok = int(r.get("thoughts_token_count") or 0)
         c_tok = int(r.get("candidates_token_count") or 0)
-        if (p_tok + t_tok + c_tok) > 0:
+        if r.get("row_kind"):
+            row_cost = float(r.get("estimated_cost_usd") or 0.0)  # another model: its own price
+        elif (p_tok + t_tok + c_tok) > 0:
             row_cost = (
                 (p_tok / 1_000_000.0) * config.input_cost_per_million_usd
                 + ((t_tok + c_tok) / 1_000_000.0) * config.output_cost_per_million_usd
@@ -108,6 +113,8 @@ def extract_run_resource_summary(job_docs: Sequence[dict[str, Any]]) -> dict[str
 
     latencies_sec: list[float] = []
     for r in ledger_rows:
+        if r.get("row_kind"):
+            continue
         if r.get("e2e_latency_ms") is not None:
             latencies_sec.append(float(r["e2e_latency_ms"]) / 1000.0)
         elif r.get("processing_latency_sec") is not None:

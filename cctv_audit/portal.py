@@ -598,6 +598,16 @@ def format_rectification_for_severity(text: str, severity: str, is_zh: bool = Fa
     return f"{standard_prefix}{stripped}"
 
 
+_RED_LINE_TITLE_WORDS_RE = re.compile(r"\s*\((?:Zero-Tolerance )?Red Line\)|(?:^|\s+)Red Line(?=:|\s*\(|\)|$)|（红线）|红线(?=：|扫描|$)")
+
+
+def title_for_severity(title: str, severity: str) -> str:
+    """The static titles call some clauses a red line; a row graded NORMAL must not say so."""
+    if (severity or "").strip().upper() == "RED_LINE":
+        return title
+    return _RED_LINE_TITLE_WORDS_RE.sub("", title or "").strip()
+
+
 def _build_bilingual_sop_entry(
     *,
     rid: str,
@@ -863,7 +873,8 @@ def build_tab1_anchor_line(finding: Any) -> str:
     """Returns the §1.3 human-readable `📍 ...` anchor line (without leading newline) for a finding.
 
     Reads the runtime clip fields defensively (`getattr`) so legacy findings without them still serialize.
-    `UNVERIFIED` findings always bind to the full 5-minute source video (design §3.6 item 1).
+    `UNVERIFIED` findings bind to the full 5-minute source video (design §3.6 item 1), except those the
+    second check sent to manual review: they carry a short clip like a formal finding.
     """
     disposition = str(getattr(getattr(finding, "disposition", ""), "value", getattr(finding, "disposition", "")) or "")
     clip_start = _opt_float(getattr(finding, "clip_start_sec", None))
@@ -888,7 +899,9 @@ def build_tab1_anchor_line(finding: Any) -> str:
     else:
         src_conf_sec = None
 
-    if disposition.upper() == "UNVERIFIED":
+    if disposition.upper() == "UNVERIFIED" and not (
+        getattr(finding, "second_check_verdict", "") and clip_dur and not fallback_reason
+    ):
         return f"{_ANCHOR_PIN} Full 5m Source Video (Action @{_fmt_mmss(src_act_sec)})"
     # Cross-video case-B fallbacks (§3.4.3) still produce a real continuous clip of the current video;
     # only failures without a usable clip bind the full source video.
@@ -1056,6 +1069,80 @@ def _extract_mmss_and_seconds(timestamp_raw: str) -> Tuple[str, int]:
     return f"{mm:02d}:{ss:02d}", mm * 60 + ss
 
 
+_CLOCK_THEN_CLIP_TIME_RE = re.compile(r"(?<![\d:])(\d{2}):(\d{2}):(\d{2})\s*[(（]\s*@?(\d{1,3}):(\d{2})(?![\d:])")
+_CLIP_TIME_THEN_CLOCK_RE = re.compile(
+    r"(?<![\d:])(\d{1,3}):(\d{2})\s*[(（/]?\s*(?:OSD|clock)?\s*[:@]?\s*(?<![\d:])(\d{2}):(\d{2}):(\d{2})(?![\d:])"
+)
+_SLICE_LOCAL_RE = re.compile(r"@\s*(\d{1,3}):(\d{2})")
+_SLICE_NO_RE = re.compile(r"Slice#(\d+)")
+
+
+def _clock_pairs(text: str) -> List[Tuple[int, int]]:
+    """`(clip second, clock second of the day)` wherever the text names a clip time next to its clock."""
+    pairs: List[Tuple[int, int]] = []
+    for m in _CLOCK_THEN_CLIP_TIME_RE.finditer(text or ""):
+        h, mi, s, cm, cs = map(int, m.groups())
+        if h < 24 and mi < 60 and s < 60:
+            pairs.append((cm * 60 + cs, h * 3600 + mi * 60 + s))
+    for m in _CLIP_TIME_THEN_CLOCK_RE.finditer(text or ""):
+        cm, cs, h, mi, s = map(int, m.groups())
+        if h < 24 and mi < 60 and s < 60:
+            pairs.append((cm * 60 + cs, h * 3600 + mi * 60 + s))
+    return pairs
+
+
+def _clock_group(video: str, timestamp_raw: str) -> Optional[Tuple[str, str]]:
+    """Cards whose times all count from 00:00 of the video. From the second slice on, the text may count from
+    the slice instead and the recording may have a gap, so those cards neither teach nor use a common clock."""
+    m = _SLICE_NO_RE.search(timestamp_raw or "")
+    return None if m and int(m.group(1)) > 0 else (video, m.group(1) if m else "")
+
+
+def video_clock_start(descriptions: Sequence[str]) -> Optional[int]:
+    """Clock (second of the day) at 00:00 of one video, learned from its cards (`_clock_group`). Only when
+    at least two different moments are named and all agree within 3 seconds; one outlier -> None."""
+    pairs = {pair for text in descriptions for pair in _clock_pairs(text)}
+    starts = [(clock - clip) % 86_400 for clip, clock in pairs]
+    return min(starts) if len({clip for clip, _ in pairs}) >= 2 and max(starts) - min(starts) <= 3 else None
+
+
+def _hms(sec: int) -> str:
+    sec %= 86_400
+    return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
+def clock_at_moment(description: str, timestamp_raw: str, video_start: Optional[int] = None) -> str:
+    """OSD clock at the moment shown on the card (Col C), not simply the first clock in the text.
+
+    The evidence text may start with an earlier event ("carried over from 07:49:44 ..."). Wherever it
+    names a clip time together with its clock, both run at the same speed, so the pair nearest to the
+    card's moment gives that moment's clock. Without such a pair, `video_start` (`video_clock_start` of
+    the same video) gives it; without that the first clock is used, as before.
+    """
+    text = description or ""
+    # The text counts from the start of the slice, Col C from the start of the video: accept either.
+    in_video = _extract_mmss_and_seconds(timestamp_raw)[1]
+    targets = {in_video}
+    local = _SLICE_LOCAL_RE.search(timestamp_raw or "")
+    if local:
+        targets.add(int(local.group(1)) * 60 + int(local.group(2)))
+    pairs = _clock_pairs(text)
+    best = min(((abs(clip - t), t, clip, clock) for clip, clock in pairs for t in targets), default=None)
+    if best is not None and best[0] <= 60:
+        _gap, target, clip_sec, clock_sec = best
+        return _hms(clock_sec + target - clip_sec)
+    clocks = _OSD_CLOCK_RE.findall(text)
+    # 00:00 is also the stamp of "the whole clip": there the card's own clock, if any, says more.
+    if video_start is not None and _MMSS_RE.search(timestamp_raw or "") and (in_video > 0 or not clocks):
+        return _hms(video_start + in_video)
+    if best is None:
+        return clocks[0] if clocks else ""
+    # The only pair is about another moment (maybe of the previous video): a clock on its own is closer.
+    paired = {_hms(clock) for _clip, clock in pairs}
+    alone = [c for c in clocks if c not in paired]
+    return alone[-1] if alone else _hms(best[3] + best[1] - best[2])
+
+
 def _extract_drive_preview_url(drive_url: str) -> Tuple[str, str]:
     cleaned = (drive_url or "").strip()
     if not cleaned:
@@ -1122,6 +1209,8 @@ def _c4_clause_hits(desc: str) -> Set[str]:
     text = _PAREN_TRAIT_RE.sub(" ", desc or "")
     lower = text.lower()
     hits: Set[str] = set()
+    if not text.strip():
+        return hits
     if "手机" in text or re.search(r"\b(?:phones?|smartphones?|mobile)\b", lower):
         hits.add("PHONE")
     if "围裙" in text or re.search(r"\baprons?\b", lower):
@@ -1132,7 +1221,20 @@ def _c4_clause_hits(desc: str) -> Set[str]:
         hits.add("ACCESSORY")
     if "倚靠" in text or re.search(r"\blean(?:s|ed|ing)?\b", lower):
         hits.add("LEANING")
+    if "APRON" in hits and not _APRON_VIOLATION_RE.search(text):
+        hits.discard("APRON")  # "wearing a beige apron, mask below the chin": the apron is only a description
     return hits
+
+
+_APRON_VIOLATION_RE = re.compile(
+    # Something is said about the apron itself, inside one clause (a comma ends it).
+    r"(?:remov\w*|took\s+off|\bleft\b|\bhung\b|hang\w*|placed|misplac\w*|\brest(?:s|ed|ing)\b|\bno\b|without|missing"
+    r"|untied|improper\w*|not\s+(?:wear|put|kept|keep|stor|hang)\w*)[^.,;，。；()]{0,40}\baprons?\b"
+    r"|\baprons?\b[^.,;，。；()]{0,40}(?:\bnot\b|untied|missing|improper\w*|remov\w*|\bleft\b|\bhung\b|hang\w*|placed|stored"
+    r"|\brest(?:s|ed|ing)\b)"
+    r"|围裙[^，。；]{0,10}(?:未|乱|放|挂)|未[^，。；]{0,8}围裙",
+    re.IGNORECASE,
+)
 
 
 def _c4_is_multi_clause(desc: str) -> bool:
@@ -1145,35 +1247,36 @@ def _c4_is_multi_clause(desc: str) -> bool:
 
 def _infer_sub_clause_title_pair(rule_id: str, rule_name: str, description: str) -> Tuple[str, str]:
     desc = description or ""
-    lower = desc.lower()
     if rule_id == "C4" and _c4_is_multi_clause(desc):
         # A store-report row aggregating several C4 sub-items of one video (`① ... ② ...`) or naming
         # 2+ distinct C4 sub-clauses gets the parent C4 title, never just the first matched sub-clause.
         return _CLEAN_SUBTITLE_BY_RULE["C4"], _CLEAN_SUBTITLE_ZH_BY_RULE["C4"]
     if rule_id == "C4":
-        if "手机" in desc or "phone" in lower or "mobile" in lower:
+        # Whole words of the described action. `Staff_A-BeigeApron-BackKitchen` is a person, not an apron issue.
+        hits = _c4_clause_hits(desc) or _c4_clause_hits(re.sub(r"[()（）]", " ", desc))
+        if "PHONE" in hits:
             return (
                 "1.4 On-Duty Red Line: Personal Mobile Phone Used at Front Bar While Attending Customer",
                 "1.4 在岗行为红线：前台接待顾客时使用私人手机",
             )
-        if "围裙" in desc or "apron" in lower:
+        if "APRON" in hits:
             return (
                 "1.2 Apron Compliance: Improper Apron Wearing or Storage",
                 "1.2 工装围裙规范：围裙穿戴或存放不合规",
             )
-        if "口罩" in desc or "mask" in lower:
+        if "MASK" in hits:
             return (
                 "1.1 Personal Grooming: Mask Not Properly Covering Nose & Mouth",
                 "1.1 个人仪容着装：口罩未规范遮挡口鼻",
             )
         # Head coverings are globally exempt (REQ-021). Staff IDs such as `Staff_A-Male-ShortHair-Glasses`
         # must never trigger a grooming title, so only whole-word jewelry / attire tokens are matched.
-        if _C4_ACCESSORY_ATTIRE_EN_RE.search(desc) or any(tok in desc for tok in _C4_ACCESSORY_ATTIRE_ZH_TOKENS):
+        if "ACCESSORY" in hits:
             return (
                 "1.1 Personal Grooming: Prohibited Jewelry, Accessories or Non-Compliant Attire",
                 "1.1 个人仪容着装：违规佩戴首饰配饰或着装不合规",
             )
-        if "倚靠" in desc or "lean" in lower:
+        if "LEANING" in hits:
             return (
                 "1.4 On-Duty Conduct: Leaning Against Counter While Waiting",
                 "1.4 在岗行为红线：等客时倚靠台面",
@@ -1284,6 +1387,13 @@ def _build_findings_and_ledger_from_rows(
     occ_counter: Dict[str, int] = {}
     video_short_map: Dict[str, Tuple[str, str]] = {}
     findings: List[Dict[str, Any]] = []
+    texts_by_group: Dict[Tuple[str, str], List[str]] = {}
+    for raw_row in tab1_rows:
+        if len(raw_row) > 7:
+            group = _clock_group(str(raw_row[1] or "").strip(), str(raw_row[2] or ""))
+            if group:
+                texts_by_group.setdefault(group, []).append(str(raw_row[7] or ""))
+    video_starts = {group: video_clock_start(texts) for group, texts in texts_by_group.items()}
 
     for row_idx, raw_row in enumerate(tab1_rows, start=1):
         row_audit_id = (
@@ -1318,8 +1428,8 @@ def _build_findings_and_ledger_from_rows(
         v_short, v_display = video_short_map[v_file]
 
         mmss, sec_in_clip = _extract_mmss_and_seconds(ts_raw)
-        osd_m = _OSD_CLOCK_RE.search(desc)
-        osd_clock = osd_m.group(1) if osd_m else ""
+        clock_group = _clock_group(v_file, ts_raw)
+        osd_clock = clock_at_moment(desc, ts_raw, video_starts.get(clock_group) if clock_group else None)
         file_id, preview_url = _extract_drive_preview_url(drive_url)
         staff_tag, staff_list = _extract_staff_tags(desc)
         mod_code, mod_name_en, mod_name_zh = _module_code_and_names(rule_id)
@@ -1344,10 +1454,15 @@ def _build_findings_and_ledger_from_rows(
         sub_clause_en, sub_clause_zh = _infer_sub_clause_title_pair(rule_id, rule_name_en, desc)
         clean_sub_en = sop_info.get("clean_subtitle_en") or sop_info.get("clean_subtitle") or _CLEAN_SUBTITLE_BY_RULE.get(rule_id) or sub_clause_en
         clean_sub_zh = sop_info.get("clean_subtitle_zh") or _CLEAN_SUBTITLE_ZH_BY_RULE.get(rule_id) or sub_clause_zh
-        full_source_video = bool(anchor["full_source_video"] or disposition == "UNVERIFIED")
+        sub_clause_en, sub_clause_zh, clean_sub_en, clean_sub_zh = (
+            title_for_severity(t, severity) for t in (sub_clause_en, sub_clause_zh, clean_sub_en, clean_sub_zh)
+        )
+        full_source_video = bool(
+            anchor["full_source_video"] or (disposition == "UNVERIFIED" and not anchor["clip_action_mmss"])
+        )
         source_video_url = resolve_source_video_url(source_video_urls, v_file)
         if not source_video_url and full_source_video and drive_url:
-            # UNVERIFIED / clip-fallback rows: Col I already IS the full source video.
+            # Rows without a short clip: Col I already IS the full source video.
             source_video_url = drive_url
 
         findings.append(
@@ -1426,8 +1541,8 @@ def _build_findings_and_ledger_from_rows(
         )
 
     ledger_list: List[Dict[str, Any]] = []
-    for l_idx, r in enumerate(tab2_rows, start=1):
-        v_file = str(r[1] if len(r) > 1 else "").strip() or "Not recorded in Sheet (historical audit)"
+    for l_idx, r in enumerate(tab2_rows, start=1):  # column order of `gcp.TAB2_HEADERS`
+        v_file = str(r[2] if len(r) > 2 else "").strip() or "Not recorded in Sheet (historical audit)"
         if v_file not in video_short_map:
             video_short_map[v_file] = _short_video_key(v_file, len(video_short_map) + 1)
         v_short, _ = video_short_map[v_file]
@@ -1437,11 +1552,11 @@ def _build_findings_and_ledger_from_rows(
             dur_val = 300.0
         try:
             p_tok = int(float(r[7])) if len(r) > 7 and str(r[7]).strip() else 0
-            c_tok = int(float(r[8])) if len(r) > 8 and str(r[8]).strip() else 0
-            t_tok = int(float(r[9])) if len(r) > 9 and str(r[9]).strip() else 0
+            t_tok = int(float(r[8])) if len(r) > 8 and str(r[8]).strip() else 0
+            c_tok = int(float(r[9])) if len(r) > 9 and str(r[9]).strip() else 0
             tot_tok = int(float(r[10])) if len(r) > 10 and str(r[10]).strip() else (p_tok + c_tok + t_tok)
             cost_val = float(r[11]) if len(r) > 11 and str(r[11]).strip() else 0.0
-            lat_val = float(r[12]) if len(r) > 12 and str(r[12]).strip() else 0.0
+            lat_val = float(r[12]) / 1000.0 if len(r) > 12 and str(r[12]).strip() else 0.0
             flag_cnt = int(float(r[13])) if len(r) > 13 and str(r[13]).strip() else 0
         except (TypeError, ValueError):
             p_tok = c_tok = t_tok = tot_tok = flag_cnt = 0
@@ -1494,27 +1609,26 @@ def _fallback_rows_from_job(job: AuditJob) -> Tuple[List[List[Any]], List[List[A
                     "",
                 ]
             )
-        lr = ckpt.ledger_row
-        if lr is None:
-            continue
         # EC-10: `TokenLedgerRow` has no `segment_duration_sec` / `processing_latency_sec` attributes.
-        tab2.append(
+        # Same column order as the report's Tab2.
+        tab2.extend(
             [
                 lr.audit_id,
+                lr.auditor_folder_id,
                 lr.video_filename,
-                ckpt.segment_index,
                 round(float(getattr(lr, "video_duration_sec", 0.0) or 0.0), 1),
                 lr.resolution,
                 lr.model_version_used,
                 lr.prompt_version_used,
                 lr.prompt_token_count,
-                lr.candidates_token_count,
                 lr.thoughts_token_count,
+                lr.candidates_token_count,
                 lr.total_token_count,
                 round(lr.estimated_cost_usd, 6),
-                round(float(getattr(lr, "e2e_latency_ms", 0) or 0) / 1000.0, 2),
+                int(getattr(lr, "e2e_latency_ms", 0) or 0),
                 lr.flagged_events_count,
             ]
+            for lr in ckpt.ledger_rows
         )
     return tab1, tab2
 
@@ -3391,6 +3505,7 @@ try {
 const isZh = () => lang === "zh";
 const tr = (enStr, zhStr) => isZh() ? zhStr : enStr;
 
+const failLabel = f => f.severity === "RED_LINE" ? tr("Fail Red Line", "判定红线") : tr("Fail Standard", "违规标准");
 const fSubTitle = f => isZh() ? (f.sub_clause_title_zh || f.sub_clause_title) : (f.sub_clause_title_en || f.sub_clause_title);
 const fPass = f => isZh() ? (f.specific_pass_zh || f.specific_pass) : (f.specific_pass_en || f.specific_pass);
 const fFail = f => isZh() ? (f.sop_fail_criteria_zh || f.sop_fail_criteria) : (f.sop_fail_criteria_en || f.sop_fail_criteria);
@@ -3906,7 +4021,7 @@ function renderHero() {
   if (DATA.sheet_url) { sheetLink.href = DATA.sheet_url; sheetLink.hidden = false; }
   else { sheetLink.hidden = true; }
 
-  const tk = DATA.token_ledger || [];
+  const tk = clipRows(DATA.token_ledger);
   const resTag = (tk[0] && tk[0].resolution && tk[0].resolution.includes("x"))
     ? (tk[0].resolution.split("x")[1] + "P ")
     : "";
@@ -4245,15 +4360,20 @@ function renderAuditHistoryHtml(f, isModal) {
 }
 
 /* ---------- Evidence Card ---------- */
+function clipRows(ledger) {
+  /* Rows of the video slices themselves; the second check adds a cost row without a duration. */
+  return (ledger || []).filter(l => !(Number(l.duration_sec) === 0 && / · second check$/.test(l.prompt_version || "")));
+}
+
 function clipLabel(f) {
-  if (isUnv(f) || f.full_source_video) return tr("▶ 5m Full Source Video", "▶ 5 分钟完整原视频");
+  if (f.full_source_video) return tr("▶ 5m Full Source Video", "▶ 5 分钟完整原视频");
   const d = Math.round(Number(f.clip_duration_sec) || 0);
   return d > 0 ? tr("▶ " + d + "s Evidence Clip", "▶ " + d + " 秒证据视频片段") : tr("▶ Evidence Clip", "▶ 证据视频片段");
 }
 
 function anchorSummary(f) {
   /* Human-readable clip/source anchor rebuilt from the Tab1 Col H `📍` line (design §1.3). */
-  if (isUnv(f) || f.full_source_video) {
+  if (f.full_source_video) {
     const at = f.source_action_mmss || f.mmss;
     return tr("📍 Full 5m source video · jump to " + at, "📍 5 分钟完整原视频 · 跳转至 " + at)
       + (f.clip_fallback_reason ? tr(" (clip fallback: " + f.clip_fallback_reason + ")", "（切片降级：" + f.clip_fallback_reason + "）") : "");
@@ -4348,7 +4468,7 @@ function cardHtml(f) {
     +     '<summary>' + tr("SOP Criteria · ", "SOP 条款对照 · ") + esc(f.rule_id) + '</summary>'
     +     '<div class="fold-body">'
     +       '<div class="fold-line"><span class="k">' + tr("Pass Standard", "标准做法") + '</span><br />' + esc(fPass(f)) + '</div>'
-    +       '<div class="fold-line bad"><span class="k">' + tr("Fail Red Line", "判定红线") + '</span><br />' + esc(fFail(f)) + '</div>'
+    +       '<div class="fold-line bad"><span class="k">' + failLabel(f) + '</span><br />' + esc(fFail(f)) + '</div>'
     +       '<div class="fold-line muted" style="font-size:11.5px">' + esc(f.doc_ref) + '</div>'
     +     '</div>'
     +   '</details>'
@@ -4546,7 +4666,7 @@ function batchConfirm() {
 /* ---------- Evidence Clip Modal ---------- */
 function capNote(f) {
   /* Dynamic modal caption derived from the real clip anchors (no hard-coded clip window). */
-  if (isUnv(f) || f.full_source_video) {
+  if (f.full_source_video) {
     const at = f.source_action_mmss || f.mmss;
     return tr("Full 5-minute source video — jump to " + at + " to review the observed moment and the follow-up",
               "5 分钟完整原视频 — 请跳转至 " + at + " 查看已观察动作及后续");
@@ -4579,8 +4699,8 @@ function srcVideoLabelZh(u) { return (!u || isDriveUrl(u)) ? "观看 5 分钟原
 function modalDriveLinks(f) {
   const clip = String((f && f.drive_url) || "");
   const src = String((f && f.source_video_url) || "");
-  const fullSrc = !!(f && (f.full_source_video || isUnv(f)));
-  // No separate short clip exists when the row binds the full source video (UNVERIFIED / clip fallback).
+  const fullSrc = !!(f && f.full_source_video);
+  // No separate short clip exists when the row binds the full source video (most UNVERIFIED rows / clip fallback).
   const showClip = !!clip && !fullSrc && !(src && clip === src);
   const source = src || (fullSrc ? clip : "");
   return { clip: showClip ? clip : "", source: source };
@@ -4637,7 +4757,7 @@ function openVideo(id) {
     + '<div><h5>' + tr("SOP Clause Criteria", "SOP 条款对照") + '</h5><div class="blk">'
     +   '<div style="font-size:13px;font-weight:700">' + esc(f.rule_id) + ' · ' + esc(rTitle(r)) + '</div>'
     +   '<div class="tx"><b>' + tr("Pass Standard ·", "标准做法 ·") + '</b> ' + esc(fPass(f)) + '</div>'
-    +   '<div class="tx" style="color:var(--red-deep)"><b>' + tr("Fail Red Line ·", "判定红线 ·") + '</b> ' + esc(fFail(f)) + '</div>'
+    +   '<div class="tx" style="color:var(--red-deep)"><b>' + failLabel(f) + ' ·</b> ' + esc(fFail(f)) + '</div>'
     +   '<div class="tx muted" style="font-size:11.5px">' + esc(f.doc_ref) + '</div>'
     + '</div></div>'
     + '<div><h5>' + tr("Rectification Advice", "整改建议") + '</h5><div class="advice">' + esc(st.note || fAdvice(f)) + '</div></div>'
@@ -4729,7 +4849,7 @@ function openReport() {
     L.push("=".repeat(58));
     L.push("门店名称：" + DATA.store_name);
     L.push("稽核单号：#" + DATA.audit_id);
-    L.push("稽核范围：" + DATA.token_ledger.length + " 段后厨监控原片");
+    L.push("稽核范围：" + clipRows(DATA.token_ledger).length + " 段后厨监控原片");
     L.push("判定依据：CHAGEE APAC Cloud Audit Parameters 2026 v1.0");
     L.push("生成时间：" + stamp);
     L.push("整改汇总：共 " + active.length + " 项（红线 " + red.length + " 项 · 一般偏差 " + nor.length + " 项）"
@@ -4766,7 +4886,7 @@ function openReport() {
     L.push("=".repeat(64));
     L.push("Store Name: " + DATA.store_name);
     L.push("Audit ID: #" + DATA.audit_id);
-    L.push("Audit Scope: " + DATA.token_ledger.length + " Kitchen CCTV Clip(s)");
+    L.push("Audit Scope: " + clipRows(DATA.token_ledger).length + " Kitchen CCTV Clip(s)");
     L.push("SOP Baseline: CHAGEE APAC Cloud Audit Parameters 2026 v1.0");
     L.push("Generated At: " + stamp);
     L.push("Summary: " + active.length + " active item(s) (" + red.length + " Red Line · " + nor.length + " Standard Deviation)"
@@ -5140,7 +5260,7 @@ function exportXLSX() {
       ["视觉引擎", tk[0] ? tk[0].model_version + "（" + tk[0].prompt_version + "）" : ""],
       ["报表导出时间", stampH],
       ["", ""],
-      ["监控原片段数", tk.length],
+      ["监控原片段数", clipRows(tk).length],
       ["监控总时长（秒）", Math.round(sum("duration_sec"))],
       ["检出事件总数", F.length],
       ["红线零容忍违规", red.length],
@@ -5167,7 +5287,7 @@ function exportXLSX() {
       ["Vision Model", tk[0] ? tk[0].model_version + " (" + tk[0].prompt_version + ")" : ""],
       ["Exported At", stampH],
       ["", ""],
-      ["Source Video Clips", tk.length],
+      ["Source Video Clips", clipRows(tk).length],
       ["Total Video Duration (sec)", Math.round(sum("duration_sec"))],
       ["Total Findings Detected", F.length],
       ["Red-Line Zero-Tolerance Violations", red.length],
@@ -5195,11 +5315,11 @@ function exportXLSX() {
     rows: [isZh() ? [
       "事件编号", "类别", "SOP 条款", "条款名称", "监控原片", "相对时间", "OSD 时钟",
       "细分违规项", "违规事实（AI 证据描述）", "严重等级", "AI 判定", "置信度",
-      "SOP 标准做法", "SOP 判定红线", "整改建议", "督导复核状态", "督导批注", "证据切片链接"
+      "SOP 标准做法", "SOP 违规标准", "整改建议", "督导复核状态", "督导批注", "证据切片链接"
     ] : [
       "Finding ID", "Module", "SOP Clause", "Clause Name", "Video Clip", "Timestamp", "OSD Clock",
       "Sub-Clause Title", "Observation (AI Evidence)", "Severity", "AI Disposition", "Confidence",
-      "SOP Pass Standard", "SOP Fail Red Line", "Rectification Advice", "Review Status", "Supervisor Note", "Evidence Clip URL"
+      "SOP Pass Standard", "SOP Fail Standard", "Rectification Advice", "Review Status", "Supervisor Note", "Evidence Clip URL"
     ]].concat(F.map(f => {
       const st = stateOf(f.id);
       const r = RULES[f.rule_id] || {};
@@ -5359,8 +5479,8 @@ function renderAppendix() {
   const sum = k => tk.reduce((s, r) => s + r[k], 0);
   const cost = sum("cost_usd");
   document.getElementById("ap-ledger-hint").textContent = isZh()
-    ? (tk.length + " 段原片合计 " + sum("total_tokens").toLocaleString() + " tokens · $" + cost.toFixed(4) + " USD")
-    : (tk.length + " clip(s) · " + sum("total_tokens").toLocaleString() + " tokens · $" + cost.toFixed(4) + " USD");
+    ? (clipRows(tk).length + " 段原片合计 " + sum("total_tokens").toLocaleString() + " tokens · $" + cost.toFixed(4) + " USD")
+    : (clipRows(tk).length + " clip(s) · " + sum("total_tokens").toLocaleString() + " tokens · $" + cost.toFixed(4) + " USD");
 
   document.getElementById("ap-ledger").innerHTML =
       '<table class="dt"><thead><tr><th>' + tr("Source Video", "监控原片") + '</th><th>' + tr("Model", "模型") + '</th><th>' + tr("Duration", "时长") + '</th><th>' + tr("Resolution", "分辨率") + '</th>'
@@ -5380,8 +5500,8 @@ function renderAppendix() {
         + '<td class="num">' + l.flagged_events + tr("", " 项") + '</td>'
       + '</tr>').join("")
     + '</tbody><tfoot><tr><td colspan="4">' + (isZh()
-        ? ('合计（平均 $' + (tk.length > 0 ? (cost / tk.length).toFixed(2) : '0.00') + ' / 5 分钟原片）')
-        : ('Total (Avg $' + (tk.length > 0 ? (cost / tk.length).toFixed(2) : '0.00') + ' / 5-min clip)')) + '</td>'
+        ? ('合计（平均 $' + (clipRows(tk).length > 0 ? (cost / clipRows(tk).length).toFixed(2) : '0.00') + ' / 5 分钟原片）')
+        : ('Total (Avg $' + (clipRows(tk).length > 0 ? (cost / clipRows(tk).length).toFixed(2) : '0.00') + ' / 5-min clip)')) + '</td>'
     + '<td class="num">' + sum("prompt_tokens").toLocaleString() + '</td>'
     + '<td class="num">' + sum("thoughts_tokens").toLocaleString() + '</td>'
     + '<td class="num">' + sum("output_tokens").toLocaleString() + '</td>'

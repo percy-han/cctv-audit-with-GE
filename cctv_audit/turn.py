@@ -21,10 +21,12 @@ from typing import Optional
 from google.genai import types
 from pydantic import BaseModel, Field
 
+from . import prompt_store
 from .config import config
 from .gcp import generate_content_with_retry
 from .link_text import canonical_link_text
 from .prompt_manager import TAB4_SPOT_CHECK_TITLE
+from .prompt_store import bundled_pack
 
 logger = logging.getLogger("cctv_audit.turn")
 
@@ -123,12 +125,7 @@ class TurnDecision(BaseModel):
     )
 
 
-TURN_CLASSIFIER_SYSTEM_INSTRUCTION = """You are the conversation turn router for the CHAGEE Store CCTV AI Auditor.
-This system enforces a strict two-step controlled workflow and understands both English and Chinese user inputs:
-- Step 1 (`inspect`): The supervisor pastes a Google Drive folder/video link or a GCS directory (`gs://bucket/prefix` or Cloud Console Storage URL). The system runs a fast `<720P` resolution preflight.
-- Step 2 (`confirm`): After reviewing the preflight report, the supervisor confirms starting the audit (e.g., "Confirm and start", "confirm", "start", "yes", "go ahead", "proceed", "run", "ok", "okay", "确认开始", "开始", "好的", "开始稽核"). Only then does the system launch background audio stripping, video slicing, and multimodal AI auditing.
-- Check Progress (`status`): The supervisor asks about progress or results (e.g., "What is the current progress?", "Is it done?", "进度如何", "跑完了吗").
-Output your classification strictly following the `TurnDecision` JSON Schema. IMPORTANT: `drive_url` (Drive link or GCS path) must appear character-for-character in the user's input — never fabricate or guess a link! Keep `reply_summary` under 20 words in English and never repeat text."""
+TURN_CLASSIFIER_SYSTEM_INSTRUCTION = bundled_pack().text(prompt_store.CHAT_ROUTER)
 
 _ROUTER_SYSTEM_INSTRUCTION = TURN_CLASSIFIER_SYSTEM_INSTRUCTION
 
@@ -210,6 +207,7 @@ def verify_url_verbatim(decision: TurnDecision, raw_conversation_text: str) -> T
 async def classify_turn_with_llm(
     conversation_text: str,
     model_name: Optional[str] = None,
+    system_instruction: str = "",
 ) -> TurnDecision:
     """Uses Gemini structured output (`TurnDecision` schema) to route the user's natural language turn."""
     cleaned = (conversation_text or "").strip()
@@ -234,7 +232,7 @@ async def classify_turn_with_llm(
         )
 
     gen_config = types.GenerateContentConfig(
-        system_instruction=TURN_CLASSIFIER_SYSTEM_INSTRUCTION,
+        system_instruction=system_instruction or TURN_CLASSIFIER_SYSTEM_INSTRUCTION,
         response_mime_type="application/json",
         response_schema=TurnDecision,
         temperature=0.0,

@@ -1,0 +1,21 @@
+# What the AI must look at for every person before judging any SOP rule.
+- subject: Personnel
+  question: How many individuals appear in the frame? Describe each person's gender, hairstyle, attire/PPE traits, and assigned station.
+- subject: Hands & Gloves
+  question: Are each person's hands bare or gloved? What is the glove color, are there any tears or stains, and what are they holding right now?
+- subject: Head, Face & Accessories
+  question: Are masks worn properly over nose and mouth (unless exempted by active country profile)? Is any prohibited jewelry, watch, ring, bracelet, or decorative accessory worn?
+- subject: Uniform & PPE Storage
+  question: Does on-duty attire comply with standards? Are any removed uniforms or aprons left unstored or misplaced?
+- subject: Hand Contact Sequence
+  question: List in chronological order every non-food-contact surface, personal item, cleaning tool, equipment component, or food utensil touched by each person's hands.
+- subject: Sink & Cleaning Procedures
+  question: Is there a physical sink or cleaning task in frame? Record the initial step sequence, net active duration, and closing drying action for each occurrence.
+- subject: Equipment, Containers & Utensils
+  question: What is the open/closed or storage state of controlled equipment (including top/internal removable parts), containers, measuring tools, and dispensing utensils?
+- subject: Trash & Floor Environment
+  question: Are trash bins covered and free of overflow? Are the floor and operating zones clean and orderly?
+- subject: Consumables, Container Color Codes & Personal Items
+  question: What are the towel color codes, source containers, and spray/chemical bottle colors and labels used during tasks? Are any personal items present in the operating area, or is any staff member at the Front Bar (POS/Order Zone) using a personal mobile phone while simultaneously attending a customer?
+- subject: Customer & Beverage Handover Flow
+  question: Is there any customer interaction or beverage handover? Record the response and transition timestamps at each stage.

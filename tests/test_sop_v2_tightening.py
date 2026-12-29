@@ -16,7 +16,6 @@ from types import SimpleNamespace
 from typing import List
 
 import pytest
-import yaml
 
 from cctv_audit import agentic_auditor
 from cctv_audit.agentic_auditor import (
@@ -29,7 +28,6 @@ from cctv_audit.agentic_auditor import (
 )
 from cctv_audit.config import config
 from cctv_audit.prompt_manager import (
-    BUNDLED_SOP_YAML_PATH,
     DEFAULT_CHAGEE_V25_RULES,
     DEFAULT_LAYER1_TEMPLATE,
     DEFAULT_VISUAL_SCAN_TARGETS,
@@ -39,6 +37,7 @@ from cctv_audit.prompt_manager import (
     parse_rules_from_sheet_rows,
     rules_to_sheet_rows,
 )
+from cctv_audit.prompt_store import BUNDLED_PROMPT_DIR
 from cctv_audit.video_ingestor import VideoSliceSegment
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -89,19 +88,10 @@ def test_rendered_prompt_zero_hat_hairnet_and_back_kitchen_phone_ban_across_both
     for row in sheet_rows:
         assert BANNED_RE.findall(" | ".join(str(c) for c in row)) == [], row[0]
 
-    # Trap T1: the bundled YAML visual scan is the live one and must mirror the Python baseline exactly.
-    raw_yaml_text = BUNDLED_SOP_YAML_PATH.read_text(encoding="utf-8")
-    assert BANNED_RE.findall(raw_yaml_text) == []
-    raw_yaml = yaml.safe_load(raw_yaml_text)
-    assert raw_yaml["version"] == 2
-    assert [(v["subject"], v["question"]) for v in raw_yaml["visual_scan"]] == [
-        (t.subject, t.question) for t in DEFAULT_VISUAL_SCAN_TARGETS
-    ]
-    assert [r["id"] for r in raw_yaml["rules"]] == [r.rule_id for r in DEFAULT_CHAGEE_V25_RULES]
-    for y, r in zip(raw_yaml["rules"], DEFAULT_CHAGEE_V25_RULES):
-        assert (y["severity"], y["description"], y["pass_criteria"], y["fail_criteria"]) == (
-            r.severity, r.check_instruction, r.pass_criteria, r.fail_criteria
-        ), r.rule_id
+    # Trap T1: no shipped prompt file carries banned wording.
+    for path in sorted(BUNDLED_PROMPT_DIR.iterdir()):
+        if path.name not in ("chat_router.md", "eval_judge.md"):
+            assert BANNED_RE.findall(path.read_text(encoding="utf-8")) == [], path.name
     assert "Back Kitchen" not in DEFAULT_VISUAL_SCAN_TARGETS[8].question
 
     # Regenerated local snapshot (scripts/init_sop_sheet.py --local-only) carries the same clean rules.

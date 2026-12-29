@@ -1,62 +1,11 @@
-# CHAGEE Store CCTV Remote Audit Rules — chagee-store-v2 (English v2 baseline)
-# Source: APAC Cloud Audit Parameters 2026 v1.0 + customer written SOP confirmation of 2026-11-23
-# (REQ-016 9-item high-risk handwashing triggers, REQ-021 global head-covering exemption and
-# front-bar customer-attending mobile phone rule).
-#
-# Runtime contract (cctv_audit/prompt_manager.py::load_rules_from_yaml):
-#   - `visual_scan` below is the LIVE pre-verdict grounding scan list rendered into the system prompt.
-#     It MUST contain exactly 10 entries and stay byte-identical to DEFAULT_VISUAL_SCAN_TARGETS.
-#   - `rules` below mirrors DEFAULT_CHAGEE_V25_RULES (24 sections, A1..D4) one-to-one as the
-#     human-readable bundled baseline; the Master SOP Sheet (or its local snapshot
-#     sop/master_sheet.{json,xlsx}) remains the versioned source when a sheet id is configured.
-#
-# Field reference:
-#   id                    Rule ID written into every finding (A1..A5, B0, B1-1, B1-2, B2..B5, C1..C8, D1..D4)
-#   name                  Rule display name
-#   category              Module heading ([A] / [B] / [C] / [D])
-#   severity              RED_LINE | NORMAL (property of the rule, not decided per finding)
-#   detection_type        presence = violation visible as an action/state; absence = required action not observed
-#   requires_full_context true when the verdict depends on an action chain or a duration window
-#   description           Verbatim check instruction rendered into Step 3 of the prompt
-#   pass_criteria         Criteria for COMPLIANT (exported to Sheet column H)
-#   fail_criteria         Criteria for VIOLATION (exported to Sheet column I)
-#   merge_window_sec      Optional Sheet column J: intra-video merge window in seconds for same-person /
-#                         same-subtype repeats (0 = never time-merged; 180 = prep cycle; 300 = whole 5-min clip)
-
-version: 2
-
-visual_scan:
-- subject: Personnel
-  question: How many individuals appear in the frame? Describe each person's gender, hairstyle, attire/PPE traits, and assigned station.
-- subject: Hands & Gloves
-  question: Are each person's hands bare or gloved? What is the glove color, are there any tears or stains, and what are they holding right now?
-- subject: Head, Face & Accessories
-  question: Are masks worn properly over nose and mouth (unless exempted by active country profile)? Is any prohibited jewelry, watch, ring, bracelet, or decorative accessory worn?
-- subject: Uniform & PPE Storage
-  question: Does on-duty attire comply with standards? Are any removed uniforms or aprons left unstored or misplaced?
-- subject: Hand Contact Sequence
-  question: List in chronological order every non-food-contact surface, personal item, cleaning tool, equipment component, or food utensil touched by each person's hands.
-- subject: Sink & Cleaning Procedures
-  question: Is there a physical sink or cleaning task in frame? Record the initial step sequence, net active duration, and closing drying action for each occurrence.
-- subject: Equipment, Containers & Utensils
-  question: What is the open/closed or storage state of controlled equipment (including top/internal removable parts), containers, measuring tools, and dispensing utensils?
-- subject: Trash & Floor Environment
-  question: Are trash bins covered and free of overflow? Are the floor and operating zones clean and orderly?
-- subject: Consumables, Container Color Codes & Personal Items
-  question: What are the towel color codes, source containers, and spray/chemical bottle colors and labels used during tasks? Are any personal items present in the operating area, or is any staff member at the Front Bar (POS/Order Zone) using a personal mobile phone while simultaneously attending a customer?
-- subject: Customer & Beverage Handover Flow
-  question: Is there any customer interaction or beverage handover? Record the response and transition timestamps at each stage.
-
-rules:
-# ───────────────────────── [A] Handwashing & Hand Hygiene ─────────────────────────
-- id: A1
+# Built-in SOP rules. Used ONLY when no Master SOP Sheet is configured; with a Sheet, edit the Sheet instead.
+- rule_id: A1
   name: A1 · High-Risk Cross-Contamination Handwashing Triggers
   category: '[A] Handwashing & Hand Hygiene (Week 1 Core Module)'
   severity: NORMAL
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     **[Trigger Definition Clause — Emit Violations Under A2 Only]**: `A1` defines the **ONLY 9 high-risk cross-contamination triggers** that open a 5-minute handwashing window (report unwashed violations under `A2`; never double-report `A1` + `A2`):
     1. Picking up items from the floor;
     2. Hand touches the floor;
@@ -72,14 +21,14 @@ rules:
     - **Explicit Non-Trigger Exemptions**: Do NOT open a handwash window for entering work zone / turning on switches, returning from breaks, cash/POS, touching a mobile phone, brief `<=3s` hair/face touch, adjusting spectacles/glasses, pulling/adjusting mask, touching the front bar transparent spit guard, door handles/curtains, equipment outer frames, or pulling/pushing only the exterior handle of an under-counter trash drawer.
   pass_criteria: Washes hands at a physical sink within 5 minutes after any of the 9 high-risk contamination triggers before gloving or touching food-contact tools (exterior trash-drawer handle and <=3s uncertain touches are exempt)
   fail_criteria: Unpaired high-risk 9-item contamination trigger retained for manual review when not already merged into an A2 unwashed-resumption RED_LINE (leaving frame or clip end -> report under A2 UNVERIFIED)
-- id: A2
+  merge_window_sec: 0
+- rule_id: A2
   name: A2 · Post-Contamination Unwashed Resumption / Direct Gloving
   category: '[A] Handwashing & Hand Hygiene (Week 1 Core Module)'
   severity: RED_LINE
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     Within the 5-minute window after an `A1` 9-item trigger, report **`A2` (`RED_LINE`)** iff **all three conditions** hold:
     1. One of the 9 high-risk `A1` contamination triggers occurs (`timestamp_in_clip` = first second of the trigger; list all co-occurring `A1` triggers; outside rule-local `>3s` exemptions, **suspected contact is never exempted** from `A2` tracking once confirmed `>3s` or on immediate triggers 1/2/3/5/8);
     2. **Zero physical-sink running-water handwashing action** occurs in the window (**Key Split**: if the staff member washes hands under running water at a sink — even with dry-hand soap, `<20s` foam scrub, or missing paper-towel dry — **exempt `A2` `RED_LINE`** and grade step defects under `A3` `NORMAL` only! **Re-Contamination Exception**: after washing hands, re-contaminating hands before gloving or touching utensils (e.g., using a paper towel to **wipe the face first and then wiping hands with the same towel**) -> report **`A2` `RED_LINE`** exclusively, never `A3`);
@@ -88,14 +37,14 @@ rules:
     - If after a valid `A1` trigger the staff leaves frame or the clip ends within 5 minutes with neither sink handwashing nor utensil/glove contact observed, emit `A2` `UNVERIFIED` (fill `unverified_observed` and `unverified_missing`).
   pass_criteria: Performs running-water handwashing at a physical sink after any A1 9-item high-risk trigger before donning gloves or touching ice maker, chiller ingredients, or food-contact utensils
   fail_criteria: Directly dons/replaces gloves or touches food-contact utensils/ingredients with zero sink handwashing after any A1 9-item trigger, or wipes face then hands with the same paper towel before gloving/resuming prep (RED_LINE; leaving frame or truncated window -> UNVERIFIED)
-- id: A3
+  merge_window_sec: 0
+- rule_id: A3
   name: A3 · 5-Step Handwashing Procedure Verification
   category: '[A] Handwashing & Hand Hygiene (Week 1 Core Module)'
   severity: NORMAL
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     Whenever a staff member performs handwashing at a physical sink, verify each step (`NORMAL`):
     | # | Step | Verification Point | Common Violation |
     |---|---|---|---|
@@ -112,42 +61,41 @@ rules:
       3. **Last 5s**: Confirm clean paper towel drying (`not dry hand with hand towel after handwashing` -> `A3`).
   pass_criteria: 'At a physical sink: wet hands under running water first -> apply soap -> net foam scrubbing >= 20s (excluding wetting and rinsing) -> rinse with clean water -> pull clean paper towel to thoroughly dry hands (each handwash evaluated independently)'
   fail_criteria: Presses soap dispenser with dry hands before wetting (apply soap before wet hand), net foam scrubbing < 20s (report each occurrence separately), fails to dry hands with paper towel after washing (not dry hand with hand towel), or wipes hands on rag/apron
-- id: A4
+  merge_window_sec: 0
+- rule_id: A4
   name: A4 · Glove Usage Compliance (Param 1.6)
   category: '[A] Handwashing & Hand Hygiene (Week 1 Core Module)'
   severity: NORMAL
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 300
-  description: |-
+  check_instruction: |-
     - Must wear gloves when handling food or food-contact ice/surfaces (`sub_item="GLOVE_WEAR"`, `NORMAL`)
     - **Must immediately replace with a fresh pair of gloves after handwashing** (washing hands then reusing old gloves = `A4` `NORMAL`, `sub_item="GLOVE_CHANGE"`; directly gloving after `A1` contamination *without* handwashing = `A2` `RED_LINE`)
     - Must immediately replace gloves whenever torn or after contacting any `A1` 9-item contamination source (`sub_item="GLOVE_CHANGE"`)
     - **Bare-Hand Visual Verification (Rule-Local Uncertainty Exemption)**: Before logging bare hands in `person_trajectories` or `findings`, inspect an unobstructed **open-view frame within ±5s** (hands in open air while approaching/leaving, clear of dark equipment cavities/rims and attire where black/dark gloves blend into dark backgrounds while bare wrists/forearms stay lit). Report bare-handed ONLY when open-view frames show natural skin tone continuous from wrist across palm/fingers with no wrist cuff boundary; never infer glove removal from temporary occlusion, and if lighting/distance cannot distinguish dark or translucent gloves from skin, **DO NOT report**.
   pass_criteria: Wears gloves throughout food handling and immediately puts on fresh gloves after handwashing or 9-item high-risk glove contamination/tearing
   fail_criteria: Handles food or cleans interior food-contact surfaces without wearing required gloves, reuses old gloves after handwashing, or fails to replace torn/9-item-contaminated gloves
-- id: A5
+  merge_window_sec: 300
+- rule_id: A5
   name: A5 · 2-Hour Periodic Handwashing (Active Only When Input >= 2 Hours)
   category: '[A] Handwashing & Hand Hygiene (Week 1 Core Module)'
   severity: NORMAL
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     - Track handwashing timestamps for each staff member and compute intervals between consecutive washes
     - Interval > 2 hours → violation
     - **If total video duration < 2 hours, explicitly state: `Segment duration under 2 hours; 2-hour periodic rule not applicable`** and do not force a violation verdict
   pass_criteria: Completes at least one compliant handwash every 2 hours on duty (or noted as not applicable when video < 2 hours)
   fail_criteria: Continuously on duty for more than 2 hours without handwashing
-# ───────────────────────── [B] Ice Maker Weekly Deep Clean ─────────────────────────
-- id: B0
+  merge_window_sec: 0
+- rule_id: B0
   name: B0 · Ice Maker Model Identification & Visual Priors (Step 1, Mandatory Output)
   category: '[B] Ice Maker Weekly Deep Clean (Week 2 Core Module)'
   severity: NORMAL
   detection_type: presence
   requires_full_context: false
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     Observe the machine brand badge, panel shape, water curtain structure, evaporator grid layout, and door opening mechanism:
     - Output: `Model = Langtuo` / `Manitowoc (HT1000)` / `Manitowoc (Indigo NXT)` / `Unconfirmed`
     - State your visual identification basis
@@ -161,14 +109,14 @@ rules:
       - **Never misclassify staff on a step stool spraying/scrubbing/wiping the `white cover` and `water curtain` on top of the ice maker, wiping the upper `water distribution tube`, or pouring sanitizer into the `water trough` as 'cleaning an air vent/AC' or 'wiping a chiller top', which would miss `B1`–`B4`!**
   pass_criteria: Accurately identifies Langtuo or Manitowoc ice maker and its 5 core components (door panel/white cover, water curtain, upper horizontal water distribution tube, evaporator grid, water trough) and applies the corresponding soak threshold
   fail_criteria: Fails to verify against the corresponding model standard, or misidentifies the white door cover/water curtain on top of the ice maker or internal distribution tube as another appliance, missing B1–B4
-- id: B1-1
+  merge_window_sec: 0
+- rule_id: B1-1
   name: B1-1 · Langtuo Complete 15-Step Weekly Clean Verification (SOP 21)
   category: '[B] Ice Maker Weekly Deep Clean (Week 2 Core Module)'
   severity: RED_LINE
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     | # | Step | Key Verification Point |
     |---|---|---|
     | 1 | **Turn off main power switch & empty ice bin** | Press `[Power]->[Off]` to drain, **wear dry gloves to turn off rear/top red main power switch**, scoop out all ice (SOP 21 1–4) |
@@ -188,14 +136,14 @@ rules:
     | 15 | **After ~2h / 5 batches: wipe bin lid holes with dry red-edged towel, discard sanitizer-ice + rinse bin & dry crevices with red-edged towel** | Mark `OUT_OF_SCOPE` if outside video window (SOP 21 39–42) |
   pass_criteria: 'Completes full Langtuo weekly clean: turns off main switch, uses only colorless sanitizer in white/clear bottle, removes door panels (white cover) & water curtains to spray and soak >= 10 min, sprays interior grid/side grid/distribution tube/bin liner and soaks >= 10 min, wipes distribution tube/interior/removable parts (including all 4 sides & edges) with clean red-edged towel from sanitizing bucket, pours 8L sanitizer into water trough, reinstalls doors & closes machine, wipes exterior with blue-edged towel'
   fail_criteria: Fails to turn off main power switch, uses yellow-bottle multipurpose cleaner (B3), wipes/scrubs/reinstalls any component (distribution tube / white cover / water curtain / interior of door / interior cavity) before 10-min soak completes (B2), fails to use clean red-edged towel from sanitizing bucket (B4), fails to wipe all 4 sides/edges of white cover or water curtain, omits pouring sanitizer into water trough, or fails to close back ice maker machine
-- id: B1-2
+  merge_window_sec: 0
+- rule_id: B1-2
   name: B1-2 · Manitowoc Complete 13-Step Weekly Clean Verification (SOP 8)
   category: '[B] Ice Maker Weekly Deep Clean (Week 2 Core Module)'
   severity: RED_LINE
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     | # | Step | Key Verification Point |
     |---|---|---|
     | 1 | **Remove front door panel, toggle CLEAN for 5-min flush, then toggle OFF and empty ice** | Toggle must be `OFF` before removing internal parts or scooping ice; **prohibit multipurpose solution in yellow bottle** (SOP 8 1–3) |
@@ -213,14 +161,14 @@ rules:
     | 13 | **Wipe silver exterior of door panel and machine body with blue-edged towel** | Remove exterior sanitizer residue and water marks (SOP 8 20–21) |
   pass_criteria: Toggles OFF power, removes door panel/distribution tube/water trough/water curtain, sprays colorless sanitizer on all parts & interior and soaks >= 5 min independently, wipes distribution tube/water curtain/trough/white cover (front, back + all 4 sides/edges) & interior with clean red-edged towel from sanitizing bucket, reinstalls 3 internal parts & pours 3L sanitizer into water trough for Self-Cleaning, wipes white inner door liner with red-edged towel & closes machine, wipes silver exterior with blue-edged towel
   fail_criteria: Fails to toggle OFF switch, uses yellow-bottle multipurpose cleaner (B3), wipes/scrubs/reinstalls any part (distribution tube / white cover / water curtain / interior of door / interior cavity) before 5-min soak completes (B2), fails to use clean red-edged towel from sanitizing bucket (B4), fails to thoroughly wipe all 4 sides/edges of white cover or water curtain, omits pouring sanitizer into water trough, or fails to close back ice maker machine
-- id: B2
+  merge_window_sec: 0
+- rule_id: B2
   name: B2 · Per-Component Sanitizer Contact Time Lock & Full-Surface (Sides/Edges) Coverage (Mandatory RED_LINE)
   category: '[B] Ice Maker Weekly Deep Clean (Week 2 Core Module)'
   severity: RED_LINE
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     - **Independently track sanitizer soak duration for each of the 5 core components** (`[Component] Spray HH:MM:SS -> First Wipe/Scrub/Reinstall HH:MM:SS = Actual X min Y sec`):
       1. **Upper horizontal white water distribution tube (`water distribution tube`)**
       2. **Front door panel / white inner cover (`door panel / white cover`, including panels on top of the ice maker or counter)**
@@ -239,14 +187,14 @@ rules:
     - Ambiguous timing → Principle 4 strict rounding = 'insufficient duration'.
   pass_criteria: Sanitizer contact duration for each of water distribution tube, white cover/door panel, water curtain, interior of door, and interior cavity meets the model threshold (Manitowoc >= 5 min / Langtuo >= 10 min), and wiping of white cover & water curtain thoroughly covers front, back, and all 4 lateral sides/edges
   fail_criteria: Any component (water distribution tube, white cover, water curtain, interior of ice maker door, interior cavity) is wiped/scrubbed/reinstalled before completing the 5/10-min sanitizer soak (RED_LINE, report B2 per component), or fails to thoroughly wipe the four lateral sides/edges of the white cover or water curtain (do not wipe the sides of white cover thoroughly)
-- id: B3
+  merge_window_sec: 0
+- rule_id: B3
   name: B3 · Chemical Container Visual Verification ('0' Tolerance + Official SOP Spray Bottle Standard)
   category: '[B] Ice Maker Weekly Deep Clean (Week 2 Core Module)'
   severity: RED_LINE
   detection_type: presence
   requires_full_context: false
-  merge_window_sec: 300
-  description: |-
+  check_instruction: |-
     - ✅ **Only Permitted Weekly Cleaning Chemical (Sanitiser) Visual Signature**: only a **colorless, clear** **Ecolab KAY-5 Sanitizer** solution is permitted, in a **white-bodied clear/translucent spray bottle (with pink/red Sanitizer label)** or **clear graduated measuring bucket (3L/8L)** (monthly descaling: Delimer in a clear bucket).
     - 🔴 **Strictly Prohibit Multipurpose Cleaner in Yellow Bottle (`Multipurpose chemical in yellow bottle` = Zero-Tolerance RED_LINE)**:
       - A **bright yellow spray bottle (`yellow bottle / yellow spray bottle`)** or **yellow liquid** is **multipurpose cleaner**, prohibited on any ice maker component!
@@ -256,14 +204,14 @@ rules:
     - Track **every chemical bottle / spray bottle** in frame (bottle color white/clear vs. **yellow bottle**, liquid color, label); if suspicious or unreadable, report `SUSPECTED · Unidentified chemical container`.
   pass_criteria: Uses only colorless Ecolab KAY-5 Sanitiser in a white/translucent spray bottle (pink label) or clear graduated bucket throughout (plus Delimer for monthly descaling); never uses a yellow-bottle multipurpose cleaner
   fail_criteria: Uses multipurpose chemical in a yellow bottle to clean the ice maker white cover, water distribution tube, or interior (RED_LINE, must report B3 independently), mixes multiple chemicals, or uses an unidentified chemical container (SUSPECTED)
-- id: B4
+  merge_window_sec: 300
+- rule_id: B4
   name: B4 · 3-Color Towel Segregation, Sanitizing Bucket Source Traceback & Perimeter Edge Wiping (Param 3.1 + Official SOP)
   category: '[B] Ice Maker Weekly Deep Clean (Week 2 Core Module)'
   severity: RED_LINE
   detection_type: presence
   requires_full_context: false
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     | Towel Color | Official SOP Designated Use | Storage & Retrieval Requirement |
     | :---: | :--- | :--- |
     | 🔴 **Red-Edged Towel** | **Direct food-contact surfaces**: ice maker interior cavity, evaporator grid, **upper water distribution tube**, water trough, float switches, **water curtain**, **white interior surface of door panel**, middle pillar inner face | **Must be stored inside a dedicated labeled sanitizing bucket filled with sanitizer solution and taken fresh from the sanitizing bucket when needed**; **strictly prohibit picking up an unsoaked towel from the countertop, machine top, step stool, or apron** |
@@ -276,14 +224,14 @@ rules:
     - Wrong towel color / towel not taken from sanitizing bucket / omitting removable part sides & edges / improper storage → violation
   pass_criteria: Uses a clean red-edged towel taken directly from a dedicated labeled sanitizing bucket to wipe the ice maker interior, distribution tube, water curtain, and white inner door liner (including all 4 lateral sides/edges), uses blue-edged towel for silver exterior surfaces, and never brings green-edged towels into the operating zone
   fail_criteria: Does not use a clean red-edged towel taken from a dedicated sanitizing bucket (not used a clean red edge towel from sanitising bucket), omits wiping the four lateral sides/edges of the white cover or water curtain (sides of white cover), cross-uses 3-color towels, leaves red-edged towel loose on the counter, or brings green-edged towel into the operating area
-- id: B5
+  merge_window_sec: 0
+- rule_id: B5
   name: B5 · Ice Scoop & Ice Handling (Param 4.1 / 4.5)
   category: '[B] Ice Maker Weekly Deep Clean (Week 2 Core Module)'
   severity: RED_LINE
   detection_type: presence
   requires_full_context: false
-  merge_window_sec: 300
-  description: |-
+  check_instruction: |-
     - 🔴 **Ice scoop stored/left inside ice bin (`stored in ice bins`) = RED_LINE** (`sub_item=""`)
     - Before and after completing an ice-dispensing task, the ice scoop must be returned to its **covered dedicated storage caddy** (returning the scoop to its dedicated caddy before disengaging / by the last 10 seconds of the clip is **100% COMPLIANT** — do NOT report `B5` and do NOT add to `unclosed_states`)
     - Dispense ice only with an ice scoop: **scooping ice with a cup (`sub_item=""`)** or **bare-handed (`sub_item="RTE_BAREHAND"`)** is strictly prohibited (apply A4 bare-hand visual verification)
@@ -291,15 +239,14 @@ rules:
     - 🔴 **Pouring excess ice back into the ice maker or ice bin = violation** (`sub_item=""`); ice bin and ice maker lids must be closed promptly after use
   pass_criteria: Dispenses ice only with an ice scoop, returns scoop to its covered dedicated caddy after use, keeps ice buckets covered when transporting ice, and closes ice bin lid promptly
   fail_criteria: Stores/leaves ice scoop inside the ice bin (RED_LINE), scoops ice with a cup or bare-handed, transports uncovered ice buckets, pours excess ice back into the ice maker/ice bin, or leaves ice bin lid open
-# ───────────────────────── [C] Continuous Red-Line Scan ─────────────────────────
-- id: C1
+  merge_window_sec: 300
+- rule_id: C1
   name: C1 · Cross-Contamination ('0' Tolerance)
   category: '[C] Continuous Red-Line Scan (Active Every Week)'
   severity: RED_LINE
   detection_type: presence
   requires_full_context: false
-  merge_window_sec: 180
-  description: |-
+  check_instruction: |-
     - Reusing dropped tools or utensils from the floor without thorough washing and sanitizing (`sub_item=""`)
     - Staff **stepping onto operating countertops** and resuming work without sanitizing the surface (`sub_item=""`)
     - 🔴 **Washing a mop, floor squeegee, or grease trap in a food-prep sink** (`sub_item=""`)
@@ -313,28 +260,28 @@ rules:
     - Placing automated dispenser hoses directly inside ingredient containers (`sub_item=""`)
   pass_criteria: Zero cross-contamination actions; food sinks used strictly for food prep, fingers never touch inner walls of customer cups, dropped utensils and dropped ingredient packaging thoroughly sanitized before reuse
   fail_criteria: Washes mop/squeegee/grease trap in food sink, touches inner wall of customer cup with fingers, grabs ready-to-eat ice/fruit bare-handed, reuses dropped utensils or dropped ingredient packaging without sanitizing, or places dispenser hoses inside ingredient containers
-- id: C2
+  merge_window_sec: 180
+- rule_id: C2
   name: C2 · Cup Usage Compliance ('0' Tolerance)
   category: '[C] Continuous Red-Line Scan (Active Every Week)'
   severity: RED_LINE
   detection_type: presence
   requires_full_context: false
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     - 🔴 Reusing disposable beverage cups
     - 🔴 Failing to discard uncollected/cancelled customer drinks or reusing their cups
     - 🔴 Applying multiple stacked order labels on a cup body (reusing a cup without removing old label)
     - 🔴 Placing POS receipts, pens, or stationery inside beverage cups or food containers
   pass_criteria: Single-use beverage cups only, single current order label per cup, no receipts or pens placed inside cups or food containers
   fail_criteria: Reuses beverage cups, applies multiple labels on a cup, or places receipts/pens/stationery inside beverage cups or food containers
-- id: C3
+  merge_window_sec: 0
+- rule_id: C3
   name: C3 · Workplace Misconduct ('0' Tolerance)
   category: '[C] Continuous Red-Line Scan (Active Every Week)'
   severity: RED_LINE
   detection_type: presence
   requires_full_context: false
-  merge_window_sec: 180
-  description: |-
+  check_instruction: |-
     - 🔴 Smoking / vaping inside the store
     - 🔴 **Playing cards**
     - 🔴 Sleeping during operating hours
@@ -344,14 +291,14 @@ rules:
     - 🔴 **Ignoring customer presence or requests**
   pass_criteria: No smoking/vaping, card playing, sleeping, eating/drinking in prep zones, filming personal/non-work videos in front of customers at the front bar, or ignoring customers while on duty
   fail_criteria: Smokes/vapes in store, plays cards, sleeps, eats/drinks during prep or in front of customers, films personal/non-work videos in front of customers at the front bar, or ignores customers
-- id: C4
+  merge_window_sec: 180
+- rule_id: C4
   name: C4 · Grooming, Apron/Personal Item Storage & On-Duty Conduct (1.1–1.4)
   category: '[C] Continuous Red-Line Scan (Active Every Week)'
   severity: RED_LINE
   detection_type: presence
   requires_full_context: false
-  merge_window_sec: 300
-  description: |-
+  check_instruction: |-
     - Prohibited accessories: earrings, watches, rings, bracelets, necklaces, false fingernails, ear studs, **decorative hair clips**
     - Attire: clean stain-free uniform & apron (no loose threads, hair, or expiry stickers on uniform), proper **mask covering nose & mouth** (`sub_item="MASK"`) (glove compliance is graded under A4, not C4); no brightly colored pants, shorts, or open-toed shoes
     - 🔴 **Front-Bar Customer-Attending Mobile Phone Rule**: Personal mobile phone use is a `RED_LINE` (`sub_item="OTHER"`) **ONLY at the Front Bar (POS / Order Zone) while a customer is simultaneously present at the counter and being attended/served by that staff member**; all other zones and non-customer idle moments are **EXEMPT — do NOT report**
@@ -362,14 +309,14 @@ rules:
     - Personal belongings not kept in designated storage; personal food or drinks placed in the production zone
   pass_criteria: Zero prohibited accessories, clean uniform/apron with proper mask, removed aprons and personal belongings kept in designated storage area (never left on counters or stools), no personal phone use at Front Bar while attending a customer, no leaning on counters
   fail_criteria: Wears watch/ring/studs/decorative hair clip, pulled-down/missing mask, removed apron or personal belongings not kept at designated storage area (Partner apron not kept at designated storage area — report as separate row), uses personal mobile phone at Front Bar while attending a customer (RED_LINE), leans on counter (RED_LINE), or places personal food/drinks in production zone
-- id: C5
+  merge_window_sec: 300
+- rule_id: C5
   name: C5 · Trash & Floor Hygiene (4.3 / 4.4)
   category: '[C] Continuous Red-Line Scan (Active Every Week)'
   severity: RED_LINE
   detection_type: presence
   requires_full_context: true
-  merge_window_sec: 300
-  description: |-
+  check_instruction: |-
     - Trash bin lid left open after use / lid missing or damaged
     - 🔴 **Trash overflowing for more than 15 minutes**
     - Non-foot-pedal trash bin used / broken pedal / bin not lined with a trash bag
@@ -378,14 +325,14 @@ rules:
     - Standing water or trash on prep / bar floor left uncleaned for **more than 15 minutes**
   pass_criteria: Foot-pedal trash bins kept covered and properly lined, temporary trash bags tied closed, no trash overflow or floor standing water exceeding 15 minutes
   fail_criteria: Trash bin left uncovered, trash overflowing > 15 minutes (RED_LINE), floor trash or standing water uncleaned > 15 minutes, or temporary trash bag untied
-- id: C6
+  merge_window_sec: 300
+- rule_id: C6
   name: C6 · Equipment & Utensils (6.x / 7.x / 8.x)
   category: '[C] Continuous Red-Line Scan (Active Every Week)'
   severity: NORMAL
   detection_type: presence
   requires_full_context: false
-  merge_window_sec: 180
-  description: |-
+  check_instruction: |-
     - Automated tea maker: visible residual water at bottom of tea barrel / tea net not drained / **hot water nozzle and latch not wiped before and after brewing** / brewing sequence violates SOP (filtering tea into ice container and stirring within 30s are checked separately under C8; do not double-report under C6)
     - Chiller doors: improper installation (off-track, not closed promptly), air gaps leaking cold air
     - Blenders must not be stored sealed
@@ -398,28 +345,28 @@ rules:
     - Omitting morning thermometer calibration / omitting manual brew temperature check / failing to verify or falsifying tea maker temperature and water volume
   pass_criteria: Tea maker/steam wand/mixer wiped, purged, and cleaned before and after use per SOP, no residual water in tea barrel, chiller doors closed tightly, ingredients weighed on digital scale
   fail_criteria: Hot water nozzle/latch not wiped, residual water in tea barrel, barrel and filter bag not washed separately, chiller door left open, chilled ingredients at room temp > 15 min, or digital scale not used
-- id: C7
+  merge_window_sec: 180
+- rule_id: C7
   name: C7 · Customer Service Standards (9.x)
   category: '[C] Continuous Red-Line Scan (Active Every Week)'
   severity: RED_LINE
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 180
-  description: |-
+  check_instruction: |-
     - 🔴 Customer waiting in the counter area for **more than 10 seconds** without proactive greeting
     - Failing to hand over receipt/change with **both hands** after payment; failing to guide customer to waiting or seating area
     - Failing to verify receipt or mobile order at beverage pickup
     - Beverage handed over unsealed/uncapped, improperly oriented, or missing straws/napkins/spoons
   pass_criteria: Proactively greets arriving customers within 10s, hands over receipts/change with both hands, verifies order at pickup, and serves sealed beverages with complete straws/napkins
   fail_criteria: Customer waits > 10s without greeting (RED_LINE), one-handed handover, order not verified at pickup, or drink unsealed/missing straws or napkins
-- id: C8
+  merge_window_sec: 180
+- rule_id: C8
   name: C8 · Automated Tea Maker Filtering into Ice & 30s Stirring (6.2 Automated Tea Maker Machine)
   category: '[C] Continuous Red-Line Scan (Active Every Week)'
   severity: NORMAL
   detection_type: absence
   requires_full_context: true
-  merge_window_sec: 0
-  description: |-
+  check_instruction: |-
     Customer SOP verbatim text (`6.2 Automated Tea Maker Machine · Filter Tea into an Ice-Prepared Container`):
     - Pour the filtered tea into a container with ice, prepared 2-3 minutes beforehand (but not more than 3 minutes in advance).
     - Stir the tea within 30 seconds of pouring to ensure even cooling. (30s from the machine prompt: “Tea is ready” / dripping stage)
@@ -436,29 +383,28 @@ rules:
     5. Record any unclosed timers at the end of the clip (ice added awaiting tea, or tea ready awaiting stir) in `carryover_state_summary` with OSD timestamp and container description.
   pass_criteria: Filtered tea is poured into a container pre-loaded with ice 2–3 minutes beforehand (<= 3 minutes), and stirred within 30 seconds from the tea maker 'Tea is ready' / dripping stage
   fail_criteria: Pours tea before adding ice; ice prepared > 3 minutes or < 2 minutes before pouring tea; or stirs > 30 seconds after 'Tea is ready' / dripping stage (or stirring not observed)
-# ───────────────────────── [D] Operations & Labor Productivity ─────────────────────────
-- id: D1
+  merge_window_sec: 0
+- rule_id: D1
   name: D1 · Valid Cup Output Counting
   category: '[D] Operations & Labor Productivity (Week 3 Core Module)'
   severity: NORMAL
   detection_type: presence
   requires_full_context: true
-  merge_window_sec: 180
-  description: |-
+  check_instruction: |-
     A valid completed cup output must traverse all four stations in frame:
     `Station 1 Label application + AI scanner` → `Station 2 Ice dosing + shaker blending` → `Station 3 Pouring into customer cup (including heating step for hot drinks)` → `Station 4 Cup sealing + handover at pick-up`
     - Traversing only partial stations → record separately as 'Unclosed N cups' and exclude from total valid count
     - Single water dispense or single cup sealing **does not count as a completed cup**
   pass_criteria: Beverage traverses all four stations (Station 1->2->3->4) to count as a valid completed cup
   fail_criteria: Fails to traverse all four stations (recorded as unclosed cup count and excluded from total valid cups)
-- id: D2
+  merge_window_sec: 180
+- rule_id: D2
   name: D2 · IPLH Calculation (Week 3 Deliverable)
   category: '[D] Operations & Labor Productivity (Week 3 Core Module)'
   severity: NORMAL
   detection_type: presence
   requires_full_context: true
-  merge_window_sec: 180
-  description: |-
+  check_instruction: |-
     ```
     IPLH (Items Per Labour Hour) = Total Valid Completed Cups ÷ Actual On-Duty Labour Hours
     Actual On-Duty Labour Hours = Σ(Each staff member's visible on-duty duration in frame, converted to hours)
@@ -466,30 +412,31 @@ rules:
     Output: **Total Store IPLH** + **Individual Per-Staff Hourly Cup Rate**. For samples < 1 hour, extrapolate linearly and state the note.
   pass_criteria: Accurately outputs total store IPLH and individual per-staff hourly cup rates
   fail_criteria: Fails to compute actual on-duty labor hours and valid cup output according to the IPLH formula
-- id: D3
+  merge_window_sec: 180
+- rule_id: D3
   name: D3 · Labor Deployment & Staffing Alignment
   category: '[D] Operations & Labor Productivity (Week 3 Core Module)'
   severity: NORMAL
   detection_type: presence
   requires_full_context: true
-  merge_window_sec: 180
-  description: |-
+  check_instruction: |-
     1. Identify operating period (Opening / Peak 13:00–13:30 / Off-Peak / Closing)
     2. Output active headcount changes over time
     3. Identify anomalies: understaffing during peak hours causing order backlog / overstaffed idle labor during off-peak or closing periods
   pass_criteria: Staffing deployment matches customer flow across operating periods
   fail_criteria: Understaffing during peak hours causes order backlog, or excess idle staffing during off-peak/closing hours
-- id: D4
+  merge_window_sec: 180
+- rule_id: D4
   name: D4 · Beverage Preparation Quality Spot-Check (Param 8.4, Minimum 3 Cups)
   category: '[D] Operations & Labor Productivity (Week 3 Core Module)'
   severity: NORMAL
   detection_type: presence
   requires_full_context: true
-  merge_window_sec: 300
-  description: |-
+  check_instruction: |-
     - Whether beverages are prepared strictly following recipe SOP
     - Proper use of measuring cups (jiggers) and shaker cups
     - **Whether ice-adding and ingredient-dosing sequence is correct**
     - Whether contents are poured out completely (after skimming excess foam, all liquid and fruit pulp in the shaker cup must be poured into the serving cup)
   pass_criteria: 'Spot-checks >= 3 cups: all follow recipe SOP, proper measuring/shaker cup use, correct ice and ingredient sequence, excess foam skimmed and contents completely poured out'
   fail_criteria: Incorrect ice and ingredient sequence, measuring cup omitted, excess foam not skimmed, or liquid/pulp not completely poured out from shaker cup
+  merge_window_sec: 300

@@ -97,6 +97,7 @@ except ImportError:  # Graceful fallback when running unit tests without fastapi
 
 from pydantic import BaseModel, Field
 
+from . import prompt_store
 from .audit_service import AuditService
 from .config import config
 from .jobs import JobState
@@ -396,6 +397,17 @@ def build_a2a_agent_card(base_url: str) -> Dict[str, Any]:
     }
 
 
+async def _chat_router_prompt() -> str:
+    """`chat_router.md` of the Tab0-selected prompt pack; empty (= the built-in copy) on any problem, so a
+    slow or broken Master Sheet never delays or breaks a chat turn."""
+    try:
+        pack = await asyncio.wait_for(audit_service.prompt_manager.load_active_prompt_pack(), timeout=5.0)
+        return "" if pack.version == prompt_store.BUNDLED_VERSION else pack.text(prompt_store.CHAT_ROUTER)
+    except Exception as exc:
+        logger.warning("Chat router uses the built-in prompt: %s", exc)
+        return ""
+
+
 async def _handle_conversation_turn(
     user_id: str,
     session_id: str,
@@ -409,7 +421,10 @@ async def _handle_conversation_turn(
     on the A2A channel, and — worse — into a truncated NDJSON body on the ADK channel, because
     the exception fires after the stream has already begun. It is a reply, not a fault.
     """
-    decision = await classify_turn_with_llm(message_text)
+    router_prompt = await _chat_router_prompt()
+    decision = await classify_turn_with_llm(
+        message_text, **({"system_instruction": router_prompt} if router_prompt else {})
+    )
     if decision.action == TurnAction.INSPECT:
         job = await audit_service.preflight(
             user_id=user_id,

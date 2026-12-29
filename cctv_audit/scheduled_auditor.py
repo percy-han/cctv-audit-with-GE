@@ -2032,8 +2032,9 @@ class ScheduledAuditEngine:
             if task_entry is not None:
                 cost_usd = round(
                     sum(
-                        c.ledger_row.estimated_cost_usd
+                        r.estimated_cost_usd
                         for c in (finished_job.completed_segments or {}).values()
+                        for r in c.ledger_rows
                     ),
                     4,
                 )

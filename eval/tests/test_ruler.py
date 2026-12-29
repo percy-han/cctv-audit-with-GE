@@ -342,7 +342,7 @@ class EvalRecordsTest(unittest.TestCase):
         self.assertAlmostEqual(rec["metrics"]["flip_rate"], 1 / 3, places=4)
 
         # When prompt/thoughts/candidates token breakdown fields are present, cost must be
-        # recomputed uniformly at config rates ($0.75/1M input, $3.75/1M output+thinking)
+        # recomputed uniformly at config rates ($1.50/1M input, $7.50/1M output+thinking)
         # even if a historical ledger row carries a legacy estimated_cost_usd.
         res_tok = mp.extract_run_resource_summary([
             {
@@ -362,8 +362,8 @@ class EvalRecordsTest(unittest.TestCase):
         self.assertEqual(res_tok["thoughts_token_count"], 10_000)
         self.assertEqual(res_tok["candidates_token_count"], 10_000)
         self.assertEqual(res_tok["total_token_count"], 420_000)
-        self.assertAlmostEqual(res_tok["cost_per_clip_usd"], 0.375, places=6)
-        self.assertAlmostEqual(res_tok["total_cost_usd"], 0.375, places=6)
+        self.assertAlmostEqual(res_tok["cost_per_clip_usd"], 0.75, places=6)
+        self.assertAlmostEqual(res_tok["total_cost_usd"], 0.75, places=6)
 
         with tempfile.TemporaryDirectory() as tmp:
             hist = Path(tmp) / "eval_history.jsonl"
@@ -556,7 +556,7 @@ class EvalRecordsTest(unittest.TestCase):
         self.assertAlmostEqual(res["holdout_recall"], 0.7692, places=4)
         self.assertAlmostEqual(res["findings_per_clip"], 6.625, places=3)
         self.assertTrue(res["guardrails_passed"])
-        self.assertAlmostEqual(res["total_cost_usd"], 0.375, places=4)
+        self.assertAlmostEqual(res["total_cost_usd"], 0.75, places=4)
         self.assertEqual(res["total_tokens"], 420_000)
         self.assertEqual(res["spreadsheet_url"], "https://docs.google.com/spreadsheets/d/report_123/edit")
 

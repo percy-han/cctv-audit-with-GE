@@ -56,8 +56,10 @@ from cctv_audit.agentic_auditor import (  # noqa: E402
     Finding,
     TokenLedgerRow,
     WindowResult,
+    consolidate_intra_video_findings,
     deduplicate_overlapping_findings,
     effective_media_mode,
+    rule_merge_window_map,
 )
 from cctv_audit.config import AuditConfig, config  # noqa: E402
 from cctv_audit.gcp import GoogleWorkspaceGateway, workspace_credentials  # noqa: E402
@@ -85,6 +87,8 @@ from eval.golden_set import (  # noqa: E402
     load_golden,
     materialize_golden,
 )
+from cctv_audit.prompt_store import EVAL_JUDGE, bundled_pack  # noqa: E402
+from cctv_audit.second_check import SecondChecker, SliceRef, second_check_model  # noqa: E402
 from eval.score_run import render_markdown, score_run  # noqa: E402
 from eval.sheet_report import publish_run_sheet_report_safely  # noqa: E402
 from eval.tune_loop import (  # noqa: E402
@@ -557,6 +561,7 @@ async def evaluate_single_folder(
     token_ledger: list[TokenLedgerRow] = []
     completed_segments: dict[str, dict[str, Any]] = {}
     carryover_summary = ""
+    second_checker = SecondChecker()
 
     for vdict in videos:
         file_id = str(vdict["file_id"])
@@ -569,6 +574,8 @@ async def evaluate_single_folder(
             window_results.append(w_res)
             all_findings.extend(w_res.findings)
             token_ledger.append(ledger_row)
+            if saved["segment"].get("second_check_ledger_row"):
+                token_ledger.append(TokenLedgerRow.model_validate(saved["segment"]["second_check_ledger_row"]))
             completed_segments[saved["ckpt_key"]] = saved["segment"]
             continue
         seg = await resolve_or_ingest_video_slice(
@@ -589,9 +596,33 @@ async def evaluate_single_folder(
             evidence_dir=None,
         )
         carryover_summary = w_res.carryover_state_summary
+        checked_row = None
+        if second_check_model(prompt_cfg):
+            # Same second check as production, so its prompt can be tuned against the golden set.
+            checked = await second_checker.check_video(
+                audit_id=job_id,
+                folder_id=folder_id,
+                video_filename=vdict["filename"],
+                findings=w_res.findings,
+                slices={
+                    seg.segment_index: SliceRef(
+                        uri=seg.gcs_uri or "",
+                        start_sec=float(seg.start_offset_sec),
+                        duration_sec=float(seg.end_offset_sec - seg.start_offset_sec),
+                        wall_clock_start=w_res.calibrated_wall_clock_start,
+                    )
+                },
+                face_contacts={seg.segment_index: getattr(w_res, "face_contacts", None) or []},
+                prompt_cfg=prompt_cfg,
+            )
+            folded = consolidate_intra_video_findings(checked.findings, rule_merge_window_map(prompt_cfg.rules))
+            w_res = w_res.model_copy(update={"findings": folded})
+            checked_row = checked.ledger_row
         window_results.append(w_res)
         all_findings.extend(w_res.findings)
         token_ledger.append(ledger_row)
+        if checked_row is not None:
+            token_ledger.append(checked_row)
         # Same shape as production SegmentCheckpoint (jobs.py), which is what the r00 baseline runs
         # were scored on: per-segment findings, keyed "<file_id>:<segment_index>".
         ckpt_key = f"{vdict['file_id']}:{seg.segment_index}"
@@ -602,6 +633,7 @@ async def evaluate_single_folder(
             "carryover_state_summary": w_res.carryover_state_summary,
             "findings": [f.model_dump(mode="json") for f in w_res.findings],
             "ledger_row": ledger_row.model_dump(mode="json"),
+            "second_check_ledger_row": checked_row.model_dump(mode="json") if checked_row else None,
         }
         if ckpt is not None:
             await asyncio.to_thread(ckpt.put, baseline_jid, file_id, {
@@ -1011,6 +1043,7 @@ async def run_sheet_triggered_eval(
         project=cfg.gcp_project,
         run_label=run_id,
         judge_model=judge_model,
+        judge_template=(getattr(prompt_cfg, "prompt_pack", None) or bundled_pack()).text(EVAL_JUDGE),
     )
     score_doc.pop("_sdk_result", None)
     if golden.origin:

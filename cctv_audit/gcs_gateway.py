@@ -185,20 +185,21 @@ TAB1_HEADERS = [
     "Supervisor Review Note",
 ]
 TAB2_HEADERS = [
-    "Store/Folder Name",
+    "Audit ID",
+    "Store Folder ID",
     "Video Filename",
     "Video Duration (sec)",
-    "Media Processing Mode",
+    "Resolution",
+    "Audited Model Version",
+    "Audited Prompt Version",
     "Input Tokens",
     "Thinking Tokens",
     "Output Tokens",
     "Total Tokens",
     "Estimated Cost (USD)",
-    "Inference Time (sec)",
+    "Inference Time (ms)",
     "Violations Found",
-    "Audit Completion Time (UTC)",
-    "Audited Prompt Version",
-    "Audited Model Version",
+    "Notes",
 ]
 TAB1_WIDTHS = [22, 28, 16, 14, 16, 12, 10, 60, 48, 28, 36]
 TAB2_WIDTHS = [22, 36, 28, 12, 12, 22, 30, 12, 12, 12, 12, 12, 14, 12, 30]
@@ -727,6 +728,10 @@ def load_gcs_sop_tabs(raw: bytes, source_uri: str) -> Dict[str, List[List[str]]]
 Body = Union[None, bytes, BinaryIO]
 
 
+class GcsObjectNotFoundError(WorkspaceAccessError):
+    """The object does not exist (HTTP 404), as opposed to a permission or service problem."""
+
+
 class GcsStorageGateway:
     """GCS implementation of the Drive/Sheets gateway interface (ADC identity, JSON API over urllib)."""
 
@@ -940,7 +945,7 @@ class GcsStorageGateway:
                     "Please check 'Version history' in Cloud Console or remove `#<generation>` to use the live version"
                 )
             if status == 404:
-                raise WorkspaceAccessError(
+                raise GcsObjectNotFoundError(
                     f"SOP configuration file `{shown}` not found (HTTP 404): please run "
                     f"`python3 scripts/init_sop_sheet.py --gcs-uri {shown} --tfvars <env>.tfvars` to upload it first, "
                     f"or verify the path and ensure `{who}` has `roles/storage.objectViewer`"

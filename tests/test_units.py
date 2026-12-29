@@ -867,7 +867,7 @@ def test_token_prices_read_env_with_safe_fallback(monkeypatch, caplog) -> None:
     monkeypatch.delenv("INPUT_COST_PER_MILLION_USD", raising=False)
     monkeypatch.delenv("OUTPUT_COST_PER_MILLION_USD", raising=False)
     cfg = AuditConfig()
-    assert (cfg.input_cost_per_million_usd, cfg.output_cost_per_million_usd) == (0.75, 3.75)
+    assert (cfg.input_cost_per_million_usd, cfg.output_cost_per_million_usd) == (1.5, 7.5)
 
     monkeypatch.setenv("INPUT_COST_PER_MILLION_USD", "1.25")
     monkeypatch.setenv("OUTPUT_COST_PER_MILLION_USD", "0")
@@ -878,7 +878,7 @@ def test_token_prices_read_env_with_safe_fallback(monkeypatch, caplog) -> None:
     monkeypatch.setenv("OUTPUT_COST_PER_MILLION_USD", "-1")
     with caplog.at_level("WARNING", logger="cctv_audit.config"):
         cfg = AuditConfig()
-    assert (cfg.input_cost_per_million_usd, cfg.output_cost_per_million_usd) == (0.75, 3.75)
+    assert (cfg.input_cost_per_million_usd, cfg.output_cost_per_million_usd) == (1.5, 7.5)
     assert "INPUT_COST_PER_MILLION_USD" in caplog.text and "OUTPUT_COST_PER_MILLION_USD" in caplog.text
 
 
@@ -948,8 +948,8 @@ def test_ledger_counts_tool_use_prompt_tokens_as_input() -> None:
     ):
         agentic_row, static_row = asyncio.run(_run())
 
-    # The expected costs below are for the Gemini 3.8 Flash Standard Paid Tier rates ($0.75/M input, $3.75/M output).
-    assert (config.input_cost_per_million_usd, config.output_cost_per_million_usd) == (0.75, 3.75)
+    # The expected costs below are for the Gemini 3.8 Flash Standard Paid Tier list price ($1.50/M input, $7.50/M output).
+    assert (config.input_cost_per_million_usd, config.output_cost_per_million_usd) == (1.5, 7.5)
 
     assert agentic_row.prompt_token_count == 9_591 + 225_724
     assert agentic_row.total_token_count == 243_954
@@ -959,13 +959,13 @@ def test_ledger_counts_tool_use_prompt_tokens_as_input() -> None:
         + agentic_row.candidates_token_count
         == agentic_row.total_token_count
     )
-    # 235,315 input x $0.75/M + 8,639 output x $3.75/M = 0.17648625 + 0.03239625 = $0.2089.
-    assert agentic_row.estimated_cost_usd == 0.2089
+    # 235,315 input x $1.50/M + 8,639 output x $7.50/M = 0.3529725 + 0.0647925 = $0.4178.
+    assert agentic_row.estimated_cost_usd == 0.4178
 
     assert static_row.prompt_token_count == 29_286
     assert static_row.total_token_count == 33_883
-    # 29,286 x $0.75/M + 4,597 x $3.75/M = 0.0219645 + 0.01723875 = $0.0392.
-    assert static_row.estimated_cost_usd == 0.0392
+    # 29,286 x $1.50/M + 4,597 x $7.50/M = 0.043929 + 0.0344775 = $0.0784.
+    assert static_row.estimated_cost_usd == 0.0784
 
 
 def test_full_v10_and_chagee_v2_yaml_prompt_loading() -> None:

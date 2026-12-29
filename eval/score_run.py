@@ -53,6 +53,11 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+if str(Path(__file__).resolve().parents[1]) not in sys.path:  # `python eval/score_run.py`
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cctv_audit import prompt_store  # noqa: E402
+from cctv_audit.prompt_store import bundled_pack, fill  # noqa: E402
+
 POINT_WINDOW_SEC = 20  # ±20s (40s total span) for instant point actions (POINT); drift enabled
 WINDOW_SEC = 60  # ±60s for continuous process / dwell / causal-chain actions (WINDOW); drift exempt
 NEAR_MISS_SEC = 180  # diagnostics only: same-video findings just outside the window
@@ -247,25 +252,14 @@ def judge_location() -> str:
     return os.environ.get("EVAL_JUDGE_LOCATION", "").strip() or "global"
 
 
-JUDGE_TEMPLATE = """You are an expert evaluator for retail tea store CCTV SOP audits. Task: Determine whether the AI audit output captured the following human-labelled violation.
+JUDGE_TEMPLATE = bundled_pack().text(prompt_store.EVAL_JUDGE)
 
-[Human Label (Ground Truth Reference)]
-{reference}
 
-[Candidate AI Audit Findings (same video, temporally pre-filtered by code)]
-{response}
-
-Scoring Rubric (evaluate strictly against the candidate findings above; do not hallucinate video content; differences in SOP clause numbering do not affect the score):
-- 1.0: At least one candidate describes the SAME moment, SAME person, and SAME violation behavior (wording may differ).
-  Example 1: If the label says "Soaping time is less than 20s", the candidate must explicitly note insufficient rubbing/lathering/soaping duration or handwashing step duration.
-  Example 2: If the label describes a multi-step cross-contamination chain (e.g., touching hair/spectacles/spit guard/cleaning tool and resuming work or touching equipment without handwashing), score 1.0 when a candidate captures both the contamination contact and resuming work / touching equipment without handwashing.
-- 0.5: A candidate points to the same moment, action, person, or object, but reports a different sub-description or only partially covers the labelled violation chain.
-  Example 1 (Sink action): If the label says "Soaping time is less than 20s", the candidate only states "improper handwashing / did not follow 5-step handwashing" without mentioning duration.
-  Example 2 (Cross-contamination / unwashed-hand chain): If the label says "Partner touches [hair / spectacles / spit guard] and [touches ice maker / resumes front bar production] without handwashing", score 0.5 when a candidate in the window captures the core unwashed-hand / glove / cross-contamination violation or the downstream equipment/ice/bar action around that timestamp (e.g., reports touching a face mask, mobile phone, pockets, or other unwashed surface and continuing work / donning gloves / handling ice or utensils without handwashing, or reports an improper action at the ice maker / bar in that window) even if the staff ID/pronoun (e.g., Staff_A vs. Staff_B, he/she/her) or the specific prior trigger object (spit guard vs. mask/phone, or hair/spectacles vs. unwashed surfaces/pockets) differs, or only one stage of the chain is described.
-- 0.0: No candidate describes this violation or any part of its causal chain.
-
-Return ONLY valid JSON with no extra text:
-{{"score": <0 or 0.5 or 1>, "explanation": "MATCH=<matched candidate ID(s), comma-separated, or NONE>; <one-sentence explanation in English quoting key evidence from the candidate>"}}"""
+def sdk_prompt_template(template: str) -> str:
+    """The Gen AI Eval SDK fills `{reference}` / `{response}` like `str.format`, so every other brace (the
+    JSON example) must be doubled. The prompt file itself stays plain, for people who edit it."""
+    doubled = template.replace("{", "{{").replace("}", "}}")
+    return doubled.replace("{{reference}}", "{reference}").replace("{{response}}", "{response}")
 
 
 def hms_to_sec(text: str) -> int | None:
@@ -534,6 +528,7 @@ def _genai_judge_fallback(
     judge_model: str,
     credentials: Any = None,
     *,
+    judge_template: str = "",
     max_attempts: int = 5,
     base_delay_sec: float = 4.0,
 ) -> tuple[list[tuple[float | None, str]], Any]:
@@ -550,7 +545,8 @@ def _genai_judge_fallback(
     )
     out: list[tuple[float | None, str]] = []
     for c in cases:
-        prompt_text = JUDGE_TEMPLATE.format(
+        prompt_text = fill(
+            judge_template or JUDGE_TEMPLATE,
             reference=c["reference"],
             response=c["response"],
         )
@@ -585,7 +581,7 @@ def _genai_judge_fallback(
 
 
 def sdk_judge(cases: list[dict[str, str]], project: str, judge_model: str,
-              credentials: Any = None) -> tuple[list[tuple[float | None, str]], Any]:
+              credentials: Any = None, judge_template: str = "") -> tuple[list[tuple[float | None, str]], Any]:
     """Grade cases with the Vertex AI GenAI Eval SDK (or ``google.genai`` fallback in slim containers).
 
     Returns ([(score, explanation), ...], raw EvaluationResult)."""
@@ -594,13 +590,13 @@ def sdk_judge(cases: list[dict[str, str]], project: str, judge_model: str,
         from agentplatform import types
         from google.genai import types as gt
     except ImportError:
-        return _genai_judge_fallback(cases, project, judge_model, credentials)
+        return _genai_judge_fallback(cases, project, judge_model, credentials, judge_template=judge_template)
 
     location = judge_location()
     client = agentplatform.Client(project=project, location=location, credentials=credentials)
     metric = types.LLMMetric(
         name="label_hit",
-        prompt_template=JUDGE_TEMPLATE,
+        prompt_template=sdk_prompt_template(judge_template or JUDGE_TEMPLATE),
         judge_model=f"projects/{project}/locations/{location}/publishers/google/models/{judge_model}",
     )
     ds = types.EvaluationDataset(eval_cases=[
@@ -1086,11 +1082,12 @@ def resolve_judge_model(project: str, credentials: Any = None) -> str:
 def score_run(*, run_dir: str | os.PathLike[str], golden_path: str | os.PathLike[str], project: str,
               run_label: str, judge_model: str = "", judge_passes: int = 3, credentials: Any = None,
               judge_fn: Callable[[list[dict[str, str]]], list[tuple[float | None, str]]] | None = None,
-              ) -> dict[str, Any]:
+              judge_template: str = "") -> dict[str, Any]:
     """Score every ``job_*.json`` in ``run_dir`` against the golden JSONL.
 
     Library entry point shared by the CLI (``main``) and ``eval/run_gcp_round.py``.
-    ``judge_fn`` replaces the live SDK judge (tests only)."""
+    ``judge_fn`` replaces the live SDK judge (tests only); ``judge_template`` = `eval_judge.md` of the
+    active prompt pack (empty = the built-in copy)."""
     if judge_passes < 1 or judge_passes % 2 == 0:
         raise ValueError("judge_passes must be an odd number >= 1")
     job_paths = sorted(Path(run_dir).glob("job_*.json"))
@@ -1110,7 +1107,7 @@ def score_run(*, run_dir: str | os.PathLike[str], golden_path: str | os.PathLike
         def judge_fn(cases):
             passes = []
             for _ in range(judge_passes):
-                verdicts, res = sdk_judge(cases, project, judge_model, credentials)
+                verdicts, res = sdk_judge(cases, project, judge_model, credentials, judge_template)
                 sdk_result.append(res)
                 passes.append(verdicts)
             return vote(passes)

@@ -47,6 +47,7 @@ CODE_ROOT = THIS_DIR.parent
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from cctv_audit.config import config  # noqa: E402
 from eval.eval_records import canonical_sop_version, compute_all_round_averages  # noqa: E402
 from eval.tune_loop import MAX_MEAN_ALERT_DENSITY  # noqa: E402
 
@@ -281,7 +282,8 @@ def build_overview_table(
     add("Mean Point-Action Timestamp Drift (sec)", m.get("mean_point_timestamp_drift_sec"), "POINT rules only (±20s)", DECIMAL_2)
     add("Max Point-Action Timestamp Drift (sec)", m.get("max_point_timestamp_drift_sec"), "", INTEGER)
     add("Mean Cost per Clip (USD)", m.get("cost_per_clip_usd"),
-        "Normalized at Input ($0.75/1M) + Thinking ($3.75/1M) + Output ($3.75/1M)", USD)
+        f"List price: input ${config.input_cost_per_million_usd:.2f}/1M, "
+        f"thinking + output ${config.output_cost_per_million_usd:.2f}/1M", USD)
     add("Total Run Cost (USD)", m.get("total_cost_usd"), "Audit model calls only, excluding Judge", USD)
     add("Mean Clip Latency (sec)", m.get("mean_clip_latency_sec"), "", DECIMAL_2)
     add("Max Clip Latency (sec)", m.get("max_clip_latency_sec"), "", DECIMAL_2)

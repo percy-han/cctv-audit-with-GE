@@ -159,14 +159,23 @@ class AuditConfig(BaseModel):
         validate_default=True,
     )
     # Token cost estimation rates (USD per 1M tokens for Gemini 3.8 Flash Standard Paid Tier:
-    # https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash — $0.75 input / $3.75 output through Dec 31, 2026)
+    # https://ai.google.dev/gemini-api/docs/pricing#gemini-3.8-flash — $1.50 input / $7.50 output list price from Jan 1, 2027)
     # Override per customer contract / model via env INPUT_COST_PER_MILLION_USD / OUTPUT_COST_PER_MILLION_USD.
     input_cost_per_million_usd: float = Field(
-        default_factory=lambda: _env_non_negative_float("INPUT_COST_PER_MILLION_USD", 0.75),
+        default_factory=lambda: _env_non_negative_float("INPUT_COST_PER_MILLION_USD", 1.5),
         ge=0.0,
     )
     output_cost_per_million_usd: float = Field(
-        default_factory=lambda: _env_non_negative_float("OUTPUT_COST_PER_MILLION_USD", 3.75),
+        default_factory=lambda: _env_non_negative_float("OUTPUT_COST_PER_MILLION_USD", 7.5),
+        ge=0.0,
+    )
+    # List price of the second-check model (Tab0 `Second_Check_Model`; default = gemini-4-argon, USD per 1M).
+    second_check_input_cost_per_million_usd: float = Field(
+        default_factory=lambda: _env_non_negative_float("SECOND_CHECK_INPUT_COST_PER_MILLION_USD", 4.0),
+        ge=0.0,
+    )
+    second_check_output_cost_per_million_usd: float = Field(
+        default_factory=lambda: _env_non_negative_float("SECOND_CHECK_OUTPUT_COST_PER_MILLION_USD", 20.0),
         ge=0.0,
     )
     enable_google_chat_notification: bool = Field(

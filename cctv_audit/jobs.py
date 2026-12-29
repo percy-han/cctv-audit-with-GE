@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from .agentic_auditor import (
+    FaceContact,
     Finding,
     ResolvedPriorState,
     TokenLedgerRow,
@@ -117,6 +118,20 @@ class SegmentCheckpoint(BaseModel):
     # this video's raw, pre-aggregation origin rows; that closure is persisted on the previous video's
     # checkpoint in the same save, so the report-time pass skips this cross-video pair.
     prior_video_closed: bool = False
+    # v2.1. Hand-to-face list of the first pass (only with Tab0 `Face_Contact_List`), and True once Filter 3,
+    # dedup and the second check of this slice's video are persisted: a resume never repeats them. The
+    # tokens of the second check are kept on slice 0.
+    face_contacts: List[FaceContact] = Field(default_factory=list)
+    second_checked: bool = False
+    second_check_ledger_row: Optional[TokenLedgerRow] = None
+
+    @property
+    def ledger_rows(self) -> List[TokenLedgerRow]:
+        return [r for r in (self.ledger_row, self.second_check_ledger_row) if r is not None]
+
+    @property
+    def total_tokens(self) -> int:
+        return sum(r.total_token_count for r in self.ledger_rows)
 
 
 class AuditJob(BaseModel):

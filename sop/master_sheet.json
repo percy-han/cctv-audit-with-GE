@@ -28,6 +28,30 @@
      "gemini-3.8-flash",
      "Governed fallback model version when primary model probe fails",
      "gemini-3.8-flash"
+    ],
+    [
+     "System_Prompt_Version",
+     "bundled",
+     "Folder under gs://<workspace bucket>/prompts/ with edited prompt files; bundled = built-in prompts. Put the old value back to roll back",
+     "bundled"
+    ],
+    [
+     "Second_Check_Model",
+     "OFF",
+     "Model that looks at every alert again before it is reported, e.g. gemini-4-argon; OFF = no second check. Raises the model cost",
+     ""
+    ],
+    [
+     "Face_Contact_List",
+     "OFF",
+     "ON = the AI also lists every hand-to-face contact and the second check judges it; needs Second_Check_Model",
+     "ON | OFF"
+    ],
+    [
+     "Never_Report_Items",
+     "",
+     "Rules or sub-items that are never reported, separated by commas, e.g. C4:LEANING",
+     ""
     ]
    ]
   },
@@ -461,7 +485,8 @@
      "Exempt_Items",
      "Disabled_Rule_IDs",
      "Extra_Prompt_Note",
-     "Enabled"
+     "Enabled",
+     "Zone_Keywords"
     ],
     [
      "SG",
@@ -469,7 +494,8 @@
      "MASK, GLOVES",
      "",
      "Singapore stores exempt routine mask & gloves; bare-hand ready-to-eat ingredient contact graded NORMAL under C1.",
-     "PAUSED"
+     "PAUSED",
+     ""
     ],
     [
      "MY",
@@ -477,7 +503,17 @@
      "MASK, GLOVES",
      "",
      "Malaysia stores exempt routine mask & gloves; bare-hand ready-to-eat ingredient contact graded NORMAL under C1.",
-     "PAUSED"
+     "PAUSED",
+     ""
+    ],
+    [
+     "ALL",
+     "",
+     "MASK",
+     "",
+     "",
+     "PAUSED",
+     "FrontBar, Front Bar, 前台"
     ]
    ]
   }

@@ -264,10 +264,10 @@ def test_oct29_v1_sheet_overwrite_preserve_config_tabs_is_lossless(capsys: pytes
     assert "Prompt_v1.1_Standard" not in written_titles and "Prompt_v1.1_Standard" not in sheet.clears
     assert "keeping 1 customer draft rule row(s) in Prompt_v1.1_Standard" in out
 
-    # (c) Tab5_Country_Overrides created with the SG / MY sample rows (PAUSED).
+    # (c) Tab5_Country_Overrides created with the sample rows (PAUSED).
     tab5 = sheet.tabs[pm.TAB5_COUNTRY_OVERRIDES_TITLE]
     assert tab5[0] == list(pm.COUNTRY_OVERRIDE_HEADERS)
-    assert {r[0]: r[5] for r in tab5[1:]} == {"SG": "PAUSED", "MY": "PAUSED"}
+    assert {r[0]: r[5] for r in tab5[1:]} == {"SG": "PAUSED", "MY": "PAUSED", "ALL": "PAUSED"}
     assert f"created new tab(s): ['{pm.TAB5_COUNTRY_OVERRIDES_TITLE}']" in out
     assert "refreshed tab(s) from the snapshot: ['Tab0_Version_Control', 'Prompt_v1.0_Standard']" in out
 

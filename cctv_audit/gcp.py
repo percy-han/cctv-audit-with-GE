@@ -689,20 +689,21 @@ TAB1_HEADERS = [
     "Supervisor Review Note",
 ]
 TAB2_HEADERS = [
-    "Store/Folder Name",
+    "Audit ID",
+    "Store Folder ID",
     "Video Filename",
     "Video Duration (sec)",
-    "Media Processing Mode",
+    "Resolution",
+    "Audited Model Version",
+    "Audited Prompt Version",
     "Input Tokens",
     "Thinking Tokens",
     "Output Tokens",
     "Total Tokens",
     "Estimated Cost (USD)",
-    "Inference Time (sec)",
+    "Inference Time (ms)",
     "Violations Found",
-    "Audit Completion Time (UTC)",
-    "Audited Prompt Version",
-    "Audited Model Version",
+    "Notes",
 ]
 REVIEW_STATUS_OPTIONS = ["PENDING", "✅ CONFIRMED", "❌ FALSE_POSITIVE", "⚠️ FOLLOWUP"]
 

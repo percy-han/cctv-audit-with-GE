@@ -22,7 +22,6 @@ from cctv_audit.agentic_auditor import (
     rule_merge_window_map,
 )
 from cctv_audit.prompt_manager import (
-    BUNDLED_SOP_YAML_PATH,
     DEFAULT_CHAGEE_V25_RULES,
     DEFAULT_LAYER1_TEMPLATE,
     DEFAULT_TAB4_SAMPLE_ROW,
@@ -32,6 +31,7 @@ from cctv_audit.prompt_manager import (
     parse_rules_from_sheet_rows,
     rules_to_sheet_rows,
 )
+from cctv_audit.prompt_store import BUNDLED_PROMPT_DIR, SOP_RULES
 from eval.tune_loop import MAX_RULE_CHARS, MAX_TOTAL_RULE_CHARS, validate_layer2_rules
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -71,10 +71,6 @@ def test_visual_scan_target5_and_target9_rollback_and_yaml_parity() -> None:
     if baseline is not None:
         assert f'question="{t["Hand Contact Sequence"]}"' in baseline
         assert "Are any personal items present in the operating area?" in baseline
-    raw = yaml.safe_load(BUNDLED_SOP_YAML_PATH.read_text(encoding="utf-8"))
-    assert [(v["subject"], v["question"]) for v in raw["visual_scan"]] == [
-        (v.subject, v.question) for v in DEFAULT_VISUAL_SCAN_TARGETS
-    ]
 
 
 def test_layer1_dark_glove_persistence_step25_and_principle6_untouched() -> None:
@@ -147,13 +143,10 @@ def test_b5_a2_a3_rollback_and_char_budget() -> None:
     assert all(len(r.check_instruction) <= MAX_RULE_CHARS for r in DEFAULT_CHAGEE_V25_RULES)
 
 
-def test_yaml_rules_mirror_python_including_merge_window() -> None:
-    raw = yaml.safe_load(BUNDLED_SOP_YAML_PATH.read_text(encoding="utf-8"))
-    assert [y["id"] for y in raw["rules"]] == [r.rule_id for r in DEFAULT_CHAGEE_V25_RULES]
-    for y, r in zip(raw["rules"], DEFAULT_CHAGEE_V25_RULES):
-        assert (y["description"], y["pass_criteria"], y["fail_criteria"], y["merge_window_sec"]) == (
-            r.check_instruction, r.pass_criteria, r.fail_criteria, r.merge_window_sec
-        ), r.rule_id
+def test_bundled_rules_file_is_the_only_source() -> None:
+    raw = yaml.safe_load((BUNDLED_PROMPT_DIR / SOP_RULES).read_text(encoding="utf-8"))
+    assert [SopRuleItem(**y) for y in raw] == list(DEFAULT_CHAGEE_V25_RULES)
+    assert not list((ROOT / "cctv_audit").glob("sop_rules*.yaml")), "a second copy of the rules would drift"
 
 
 # ───────────────────────────── Part 3: Sheet Col J ─────────────────────────────

@@ -362,12 +362,12 @@ def test_tab5_auto_creation_seeds_paused_rows_preserves_tab5_portal_links_and_in
     assert fake.tabs["Tab5_Portal_Links"][1][0] == "bi_dash"
     tab5 = fake.tabs[TAB5_COUNTRY_OVERRIDES_TITLE]
     assert tab5[0] == list(COUNTRY_OVERRIDE_HEADERS)
-    assert {r[0]: r[5] for r in tab5[1:]} == {"SG": "PAUSED", "MY": "PAUSED"}
+    assert {r[0]: r[5] for r in tab5[1:]} == {"SG": "PAUSED", "MY": "PAUSED", "ALL": "PAUSED"}
     added = [r["addSheet"]["properties"]["title"] for b in fake.batch_bodies for r in b["requests"] if "addSheet" in r]
     assert added == [TAB5_COUNTRY_OVERRIDES_TITLE]
     # Seeded PAUSED rows parse to zero active profiles (global baseline stays in force).
     profiles = asyncio.run(client.read_country_overrides("1LiveSheet"))
-    assert {p.country_code for p in profiles} == {"SG", "MY"} and not any(p.enabled for p in profiles)
+    assert {p.country_code for p in profiles} == {"SG", "MY", "ALL"} and not any(p.enabled for p in profiles)
     # Zero-GWS and the PromptManager wrapper.
     mgr = pm.PromptManager(sheet_client=client, known_valid_models={"gemini-3.8-flash"})
     assert asyncio.run(mgr.load_country_overrides("")) == []
@@ -390,7 +390,7 @@ def test_tab5_auto_creation_seeds_paused_rows_preserves_tab5_portal_links_and_in
     snap = mod.load_snapshot(mod.DEFAULT_SNAPSHOT)
     assert any(t["title"] == TAB5_COUNTRY_OVERRIDES_TITLE for t in snap)
     assert json.loads(mod.DEFAULT_SNAPSHOT.read_text(encoding="utf-8"))["tabs"][-1]["title"] == TAB5_COUNTRY_OVERRIDES_TITLE
-    assert mod.allowed_column_widths(TAB5_COUNTRY_OVERRIDES_TITLE) == (6,)
+    assert mod.allowed_column_widths(TAB5_COUNTRY_OVERRIDES_TITLE) == (6, 7)
     assert mod.allowed_column_widths(pm.TAB2_SCHEDULED_TITLE) == (9, 10)
     assert mod.allowed_column_widths(pm.TAB0_TITLE) is None
     assert mod.allowed_column_widths(pm.DEFAULT_PROMPT_TAB_TITLE) == (9, 10)
