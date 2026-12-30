@@ -306,7 +306,7 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(len(sheets.batch_updates), 3)
         self.assertEqual(len(sheets.value_updates), 1)
 
-    def test_chart_row_cap_keeps_header_and_latest_rounds_or_runs(self):
+    def test_charts_use_one_contiguous_range_when_history_is_long(self):
         base_rows, score, _, golden = _fixture()
         template = base_rows[-1]
         many_records = []
@@ -328,20 +328,14 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(len(spec.tables[2].rows), 21)
         self.assertEqual(len(spec.tables[3].rows), 21)
         chart_reqs = spec.chart_requests
-        # Round chart (chart 3: Chart 4 Core Recall & Alert Hit Rate by Round) caps to latest MAX_CHART_ROUNDS (12) while keeping row 0 header
-        round_domain_sources = chart_reqs[3]["addChart"]["chart"]["spec"]["basicChart"]["domains"][0]["domain"]["sourceRange"]["sources"]
-        self.assertEqual(len(round_domain_sources), 2)
-        self.assertEqual(round_domain_sources[0]["startRowIndex"], 0)
-        self.assertEqual(round_domain_sources[0]["endRowIndex"], 1)
-        self.assertEqual(round_domain_sources[1]["startRowIndex"], 21 - srp.MAX_CHART_ROUNDS)
-        self.assertEqual(round_domain_sources[1]["endRowIndex"], 21)
-        # Run chart (last chart: Chart 7) caps to latest MAX_CHART_RUNS (15) while keeping row 0 header
-        run_domain_sources = chart_reqs[-1]["addChart"]["chart"]["spec"]["basicChart"]["domains"][0]["domain"]["sourceRange"]["sources"]
-        self.assertEqual(len(run_domain_sources), 2)
-        self.assertEqual(run_domain_sources[0]["startRowIndex"], 0)
-        self.assertEqual(run_domain_sources[0]["endRowIndex"], 1)
-        self.assertEqual(run_domain_sources[1]["startRowIndex"], 21 - srp.MAX_CHART_RUNS)
-        self.assertEqual(run_domain_sources[1]["endRowIndex"], 21)
+        # The Sheets API rejects a chart whose header row and data rows are two separate ranges (live 400 error).
+        for req in chart_reqs:
+            chart = req["addChart"]["chart"]["spec"]["basicChart"]
+            for rng in [d["domain"] for d in chart["domains"]] + [x["series"] for x in chart["series"]]:
+                self.assertEqual(len(rng["sourceRange"]["sources"]), 1)
+        for req in (chart_reqs[3], chart_reqs[-1]):
+            src = req["addChart"]["chart"]["spec"]["basicChart"]["domains"][0]["domain"]["sourceRange"]["sources"][0]
+            self.assertEqual((src["startRowIndex"], src["endRowIndex"]), (0, 21))
 
 
 if __name__ == "__main__":

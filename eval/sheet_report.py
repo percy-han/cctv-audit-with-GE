@@ -76,8 +76,6 @@ INTEGER = {"type": "NUMBER", "pattern": "#,##0"}
 CHART_WIDTH_PX = 900
 CHART_HEIGHT_PX = 380
 CHART_ROW_STRIDE = 21  # rows between stacked charts (~380 px at the default 21 px row height)
-MAX_CHART_ROUNDS = 12
-MAX_CHART_RUNS = 15
 
 
 # --------------------------------------------------------------------------------------- pure layer
@@ -635,35 +633,8 @@ def build_runs_table(history: Sequence[dict[str, Any]], current_run_id: str) -> 
     return t
 
 
-def _col_range(
-    sheet_id: int,
-    col: int,
-    n_rows: int,
-    *,
-    max_data_rows: int | None = None,
-) -> dict[str, Any]:
-    if max_data_rows is not None and max_data_rows > 0 and (n_rows - 1) > max_data_rows:
-        start_data_row = n_rows - max_data_rows
-        return {
-            "sourceRange": {
-                "sources": [
-                    {
-                        "sheetId": sheet_id,
-                        "startRowIndex": 0,
-                        "endRowIndex": 1,
-                        "startColumnIndex": col,
-                        "endColumnIndex": col + 1,
-                    },
-                    {
-                        "sheetId": sheet_id,
-                        "startRowIndex": start_data_row,
-                        "endRowIndex": n_rows,
-                        "startColumnIndex": col,
-                        "endColumnIndex": col + 1,
-                    },
-                ]
-            }
-        }
+def _col_range(sheet_id: int, col: int, n_rows: int) -> dict[str, Any]:
+    """Header and all rows as ONE range: the Sheets API rejects a chart whose header and data rows are apart."""
     return {"sourceRange": {"sources": [{
         "sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": n_rows,
         "startColumnIndex": col, "endColumnIndex": col + 1,
@@ -697,7 +668,6 @@ def build_chart_request(
     right_title: str = "",
     anchor_row: int,
     anchor_col: int = 0,
-    max_data_rows: int | None = None,
 ) -> dict[str, Any]:
     """A native ``basicChart`` whose domain is the text label column, so the X axis is categorical."""
     n = len(table.rows)
@@ -715,9 +685,9 @@ def build_chart_request(
                 "legendPosition": "BOTTOM_LEGEND",
                 "headerCount": 1,
                 "axis": axis,
-                "domains": [{"domain": _col_range(table.sheet_id, table.col(domain_header), n, max_data_rows=max_data_rows)}],
+                "domains": [{"domain": _col_range(table.sheet_id, table.col(domain_header), n)}],
                 "series": [
-                    {"series": _col_range(table.sheet_id, table.col(h), n, max_data_rows=max_data_rows), "type": typ, "targetAxis": ax}
+                    {"series": _col_range(table.sheet_id, table.col(h), n), "type": typ, "targetAxis": ax}
                     for h, typ, ax in series
                 ],
             },
@@ -833,30 +803,26 @@ def build_chart_requests(rounds: Table, cats: Sequence[str], ofs: Sequence[str],
                 ("CONFIRMED-Only Recall", "COLUMN", "LEFT_AXIS"),
                 ("Alert Hit Rate", "LINE", "LEFT_AXIS")],
         bottom_title="Round · SOP Version", left_title="Rate", anchor_row=round_chart_base,
-        anchor_col=round_chart1_col,
-        max_data_rows=MAX_CHART_ROUNDS))
+        anchor_col=round_chart1_col))
     if cats:
         reqs.append(build_chart_request(
             rounds, title="Chart 5: Recall by SOP Category across Rounds", domain_header="Round",
             series=[(c, "COLUMN", "LEFT_AXIS") for c in cats],
             bottom_title="Round · SOP Version", left_title="Recall", anchor_row=round_chart_base + CHART_ROW_STRIDE,
-            anchor_col=0,
-            max_data_rows=MAX_CHART_ROUNDS))
+            anchor_col=0))
     if ofs:
         reqs.append(build_chart_request(
             rounds, title="Chart 6: Recall by Outlet × Audit Focus across Rounds", domain_header="Round",
             series=[(o, "COLUMN", "LEFT_AXIS") for o in ofs],
             bottom_title="Round · SOP Version", left_title="Recall", anchor_row=round_chart_base + CHART_ROW_STRIDE,
-            anchor_col=7,
-            max_data_rows=MAX_CHART_ROUNDS))
+            anchor_col=7))
     reqs.append(build_chart_request(
         runs, title=f"Chart 7: Per-Run Alert Density / Timestamp Drift / Cost per Clip (Guardrail {MAX_MEAN_ALERT_DENSITY:.1f} findings/clip)",
         domain_header="Run",
         series=[("Mean Findings / Clip", "COLUMN", "LEFT_AXIS"), ("Mean Timestamp Drift (sec)", "COLUMN", "LEFT_AXIS"),
                 (GUARDRAIL_HEADER, "LINE", "LEFT_AXIS"), ("Mean Cost / Clip (USD)", "LINE", "RIGHT_AXIS")],
         bottom_title="Round · Run", left_title="Findings/Clip · Seconds", right_title="USD / Clip",
-        anchor_row=len(runs.rows) + 2,
-        max_data_rows=MAX_CHART_RUNS))
+        anchor_row=len(runs.rows) + 2))
     return reqs
 
 

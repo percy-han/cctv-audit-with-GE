@@ -463,6 +463,10 @@ def apply_country_override_to_findings(findings: Sequence[Finding], profile: Any
         _rule_key(str(x)) for x in (_profile_attr(profile, "disabled_rule_ids", "country_disabled_rule_ids") or [])
     }
     disabled.discard("")
+    # A Sheet may keep the NORMAL cross-contamination items in their own row `C1-2`: a downgraded bare-hand
+    # contact belongs there, otherwise the per-rule report row would mix it with the C1 red lines.
+    active = {_rule_key(str(getattr(r, "rule_id", "") or "")) for r in (_profile_attr(profile, "rules") or [])}
+    bare_hand_rule = "C1-2" if "C1-2" in active else "C1"
     out: List[Finding] = []
     for f in findings:
         key = _rule_key(f.rule_id)
@@ -499,7 +503,7 @@ def apply_country_override_to_findings(findings: Sequence[Finding], profile: Any
                 if suffix not in evidence:
                     evidence = f"{evidence} {suffix}".strip()
                 out.append(
-                    f.model_copy(update={"rule_id": "C1", "severity": Severity.NORMAL, "evidence": evidence})
+                    f.model_copy(update={"rule_id": bare_hand_rule, "severity": Severity.NORMAL, "evidence": evidence})
                 )
                 continue
         if sub in ("", "OTHER"):
@@ -932,7 +936,10 @@ def never_report_entry_is_known(entry: str) -> bool:
 
 
 # Rules whose only time-mergeable sub-clause is a structured `sub_item` (all others are per-occurrence).
-_SUB_ITEM_ONLY_MERGE_RULES: dict[str, frozenset[str]] = {"C1": frozenset({"RTE_BAREHAND"})}
+_SUB_ITEM_ONLY_MERGE_RULES: dict[str, frozenset[str]] = {
+    "C1": frozenset({"RTE_BAREHAND"}),
+    "C1-2": frozenset({"RTE_BAREHAND"}),
+}
 # Equipment/environment-only rules: rows without any staff tag may still merge (same machine state).
 _STAFFLESS_MERGE_RULES = frozenset({"B3", "B5", "C5"})
 

@@ -378,6 +378,7 @@ _DEFAULT_DOC_REF_BY_PREFIX: Dict[str, str] = {
     "B4": "APAC Cloud Audit Parameters 2026 v1.0 · Table 3.1 & SOP 8/21",
     "B5": "APAC Cloud Audit Parameters 2026 v1.0 · Table 4.1 / 4.5",
     "C1": "APAC Cloud Audit Parameters 2026 v1.0 · '0' Tolerance Cross-Contamination",
+    "C1-2": "4.5 Cross-Contamination Hazards · APAC Cloud Audit Parameters 2026 v1.0",
     "C2": "APAC Cloud Audit Parameters 2026 v1.0 · '0' Tolerance Cup Hygiene",
     "C3": "APAC Cloud Audit Parameters 2026 v1.0 · '0' Tolerance Misconduct",
     "C4": "APAC Cloud Audit Parameters 2026 v1.0 · Table 1.1–1.4",
@@ -404,7 +405,8 @@ _CLEAN_SUBTITLE_BY_RULE: Dict[str, str] = {
     "B3": "Ice Maker Chemical Bottle Verification (White/Clear KAY-5 Only; Yellow Bottle Prohibited)",
     "B4": "3-Color Towel Separation, Sanitizer Bucket Origin & Perimeter Frame Wiping",
     "B5": "Ice Scoop Dedicated Holder Storage & Sanitary Ice Scooping",
-    "C1": "Zero-Tolerance Cross-Contamination Red Line (Dedicated Sinks / No Bare-Hand Contact / Cup Interior)",
+    "C1": "Zero-Tolerance Cross-Contamination Red Line (Dedicated Sinks / Dropped Items / Counter Surface)",
+    "C1-2": "Cross-Contamination Hazards (Bare-Hand Ice or Fruit / Cup Interior / Dispenser Hose)",
     "C2": "Single-Use Customer Cups & Single-Label Compliance",
     "C3": "Zero-Tolerance On-Duty Misconduct (No Smoking / Gaming / Sleeping / Eating / Filming in Front of Customers)",
     "C4": "Staff Grooming (Mask/Apron/Accessories), Personal Items & No Front-Bar Phone While Attending Customers",
@@ -431,7 +433,8 @@ _CLEAN_SUBTITLE_ZH_BY_RULE: Dict[str, str] = {
     "B3": "制冰机化学品容器视觉鉴别（仅限白底透明瓶 KAY-5 消毒液，严禁黄瓶多功能清洁剂）",
     "B4": "三色毛巾专布专用、消毒桶取用起点溯源与四周边框擦拭",
     "B5": "冰铲专用收纳盒存放与规范取冰（严禁冰铲留置冰仓或平放台面）",
-    "C1": "零容忍交叉污染红线扫描（专槽专用/禁徒手抓冰果/禁碰客用杯内壁）",
+    "C1": "零容忍交叉污染红线扫描（专槽专用/掉落物复用/踩踏台面）",
+    "C1-2": "交叉污染隐患（徒手抓冰或水果/手碰杯内壁/软管直接放料盒）",
     "C2": "客用杯具一次性使用与单张标签规范",
     "C3": "在岗零容忍不当行为（禁吸烟/玩牌/睡觉/备餐区饮食/顾客面前拍非工作视频/冷落顾客）",
     "C4": "员工仪容着装（口罩/围裙/禁饰品）、个人物品存放与严禁前台接待顾客时使用私人手机",
@@ -458,7 +461,8 @@ _DEFAULT_PASS_EN_BY_RULE: Dict[str, str] = {
     "B3": "Use only colorless KAY-5 sanitizer in the white/clear spray bottle for ice maker sanitizing; never use yellow multi-purpose cleaner bottles.",
     "B4": "Use a clean red-trimmed towel taken directly from the labeled red sanitizer bucket to wipe ice maker interior, water distributor, curtain, and door frame edges.",
     "B5": "Retrieve ice scoop from the covered dedicated holder, wear disposable gloves while scooping ice, and return the scoop to the holder immediately after use.",
-    "C1": "Strictly separate handwashing, food-prep, and mop sinks; never touch ice/fruit with bare hands or touch the inner wall/rim of customer cups.",
+    "C1": "Strictly separate handwashing, food-prep, and mop sinks; discard dropped food, and disinfect dropped utensils and packaging before reuse.",
+    "C1-2": "Handle ice, fruit and toppings with tools or gloves, hold cups by the outside, and keep dispenser hoses out of ingredient containers.",
     "C2": "Use each customer cup once only, apply a single order label cleanly, and never place receipts or pens inside food containers.",
     "C3": "Maintain professional conduct; no smoking, card playing, sleeping, eating/drinking in prep zones, filming personal/non-work videos in front of customers at the front bar, or ignoring customers.",
     "C4": "Wear mask covering nose and mouth, gloves, and clean apron properly (hang removed aprons and store personal belongings in designated area); never use a personal mobile phone at the Front Bar while attending a customer.",
@@ -485,7 +489,8 @@ _DEFAULT_FAIL_EN_BY_RULE: Dict[str, str] = {
     "B3": "Spraying or cleaning the ice maker with a yellow bottle (multi-purpose detergent) or unapproved chemical container (Zero-Tolerance Red Line).",
     "B4": "Wiping ice maker interior/parts with a yellow/blue towel, an un-sanitized towel from the counter, or missing perimeter frame wiping.",
     "B5": "Leaving the ice scoop buried in the ice bin, laying it flat on top of the machine/counter, or scooping ice without gloves.",
-    "C1": "Washing mops/cleaning tools or hands in food/utensil sinks, grabbing ice/garnishes with bare hands, or fingers touching the inside of customer cups.",
+    "C1": "Washing mops/cleaning tools or hands in food/utensil sinks, or reusing dropped utensils, food or packaging without the required discarding or disinfection.",
+    "C1-2": "Grabbing ice, fruit or toppings with bare hands, touching the inner wall of a customer cup, or placing a dispenser hose inside an ingredient container.",
     "C2": "Reusing customer cups, stacking wet cups improperly, or placing receipts/pens inside cups or food containers.",
     "C3": "Smoking/vaping, playing cards, sleeping, eating/drinking in prep zones, filming personal/non-work videos in front of customers at the front bar, or leaving customers unattended.",
     "C4": "Wearing prohibited jewelry/decorative hair clips, pulled-down/missing mask, removed apron or personal belongings left outside designated storage, leaning on counter, or using a personal mobile phone at the Front Bar while attending a customer.",
@@ -512,7 +517,8 @@ _DEFAULT_RECTIFICATION_BY_RULE: Dict[str, str] = {
     "B3": "[48h Red-Line Rectification] Immediately remove and isolate the yellow multi-purpose cleaner bottle; reiterate that ice maker sanitizing must only use colorless KAY-5 sanitizer in the white/clear spray bottle.",
     "B4": "[48h Red-Line Rectification] Wipe ice maker interior, water pipe, water curtain, and inner door walls strictly using a clean red-trimmed towel taken directly from the labeled sanitizer bucket.",
     "B5": "Immediately wash and sanitize the ice scoop and return it to its covered dedicated holder; never leave the ice scoop inside the ice bin or flat on the counter.",
-    "C1": "[48h Red-Line Rectification] Immediately eliminate cross-contamination hazards; strictly prohibit washing mops/cleaning tools in food sinks or touching ready-to-eat ingredients with bare hands.",
+    "C1": "[48h Red-Line Rectification] Immediately eliminate cross-contamination hazards; never wash mops/cleaning tools in food sinks, and never reuse dropped utensils, food or packaging without the required discarding or disinfection.",
+    "C1-2": "Coach staff to use tools or gloves for ice, fruit and toppings, to hold cups by the outside, and to keep dispenser hoses out of ingredient containers.",
     "C2": "[48h Red-Line Rectification] Strictly prohibit reusing beverage cups or placing receipts/pens inside food containers.",
     "C3": "[48h Red-Line Rectification] Conduct formal disciplinary review with involved staff and eliminate on-duty misconduct in work areas.",
     "C4": "Ensure all staff wear masks covering nose & mouth, avoid prohibited jewelry/accessories, store removed aprons and personal belongings in the designated area, and strictly prohibit personal mobile phone use at the Front Bar while attending customers.",
@@ -539,7 +545,8 @@ _DEFAULT_RECTIFICATION_ZH_BY_RULE: Dict[str, str] = {
     "B3": "【48h 红线整改】立即停用并隔离黄色瓶身多功能清洁剂，重申制冰机清洁仅限使用白底透明喷壶盛装的无色 KAY-5 消毒液。",
     "B4": "【48h 红线整改】擦拭制冰机内腔、布水管、挡水帘与门板白色内壁必须使用从专用贴标消毒桶中随用随取的干净红边毛巾。",
     "B5": "立即清洗消毒冰铲并放回带盖专用收纳盒，严禁将冰铲存放在冰仓内或随手平放在操作台面。",
-    "C1": "【48h 红线整改】立即消除交叉污染隐患，严禁在食品水槽清洗拖把/清洁工具或徒手接触即食原料。",
+    "C1": "【48h 红线整改】立即消除交叉污染隐患，严禁在食品水槽清洗拖把/清洁工具，严禁未经消毒复用掉落的器具、食品或包装。",
+    "C1-2": "提醒员工取用冰块、水果和小料时使用工具或戴手套，手持杯身外侧，不要把设备软管直接放进料盒。",
     "C2": "【48h 红线整改】严禁重复使用饮品杯或将收银小票、笔放入食品容器。",
     "C3": "【48h 红线整改】严肃约谈涉事员工，杜绝工作区不当行为。",
     "C4": "督促全员规范佩戴口罩、禁戴违规饰品、将脱下围裙及个人物品放入指定存放区；重申前台点单区接待顾客时严禁使用私人手机红线。",
@@ -598,7 +605,10 @@ def format_rectification_for_severity(text: str, severity: str, is_zh: bool = Fa
     return f"{standard_prefix}{stripped}"
 
 
-_RED_LINE_TITLE_WORDS_RE = re.compile(r"\s*\((?:Zero-Tolerance )?Red Line\)|(?:^|\s+)Red Line(?=:|\s*\(|\)|$)|（红线）|红线(?=：|扫描|$)")
+_RED_LINE_TITLE_WORDS_RE = re.compile(
+    r"\s*\((?:Zero-Tolerance )?Red Line\)|(?:^|\s+)Red Line(?=:|\s*\(|\)|$)|（红线）|红线(?=：|扫描|$)"
+    r"|Zero-Tolerance\s+|零容忍"
+)
 
 
 def title_for_severity(title: str, severity: str) -> str:

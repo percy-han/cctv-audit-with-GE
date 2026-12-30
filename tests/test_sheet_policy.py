@@ -59,3 +59,39 @@ def test_non_violation_rows_are_never_touched() -> None:
 def test_unknown_sub_item_is_reported_not_silently_ignored(entry) -> None:
     s = parse_runtime_switches({"Never_Report_Items": entry})
     assert s.never_report_items == [] and len(s.warnings) == 1 and "ignored" in s.warnings[0]
+
+
+def test_normal_cross_contamination_items_have_their_own_row() -> None:
+    """Sheet row `C1-2` (NORMAL): graded by code, never folded into a C1 red line, no red-line wording."""
+    from types import SimpleNamespace
+
+    from cctv_audit import portal
+    from cctv_audit.agentic_auditor import (
+        Disposition,
+        Finding,
+        Severity,
+        aggregate_video_findings_by_rule,
+        apply_country_override_to_findings,
+        apply_sheet_policy_to_findings,
+    )
+
+    def found(rule, sub, evidence, at):
+        return Finding(rule_id=rule, disposition=Disposition.CONFIRMED, severity=Severity.RED_LINE, sub_item=sub,
+                       evidence=evidence, timestamp_in_clip=at).sanitise().with_segment_context(0, 0.0)
+
+    split = [SimpleNamespace(rule_id="C1", severity="RED_LINE"), SimpleNamespace(rule_id="C1-2", severity="NORMAL")]
+    cfg = SimpleNamespace(rules=split, switches=None, country_code="SG", country_exempt_items=["GLOVES"],
+                          country_disabled_rule_ids=[])
+    rows = [found("C1", "", "Staff_B reuses a dropped spoon", "03:00"),
+            found("C1-2", "", "Staff_A touches the inner wall of a cup", "00:20"),
+            found("B5", "RTE_BAREHAND", "Staff_A grabs ice with bare hands", "01:00")]
+    rows = apply_sheet_policy_to_findings(apply_country_override_to_findings(rows, cfg), cfg)
+    got = {f.rule_id: f.severity for f in aggregate_video_findings_by_rule(rows)}
+    assert got == {"C1": Severity.RED_LINE, "C1-2": Severity.NORMAL}
+    # A Sheet without the extra row keeps the old target.
+    cfg.rules = split[:1]
+    old = apply_country_override_to_findings([found("B5", "RTE_BAREHAND", "Staff_A grabs ice", "01:00")], cfg)
+    assert old[0].rule_id == "C1"
+    for title in (portal._CLEAN_SUBTITLE_BY_RULE["C1"], portal._CLEAN_SUBTITLE_ZH_BY_RULE["C1"]):
+        shown = portal.title_for_severity(title, "NORMAL")
+        assert not any(w in shown for w in ("Red Line", "Zero-Tolerance", "红线", "零容忍")), shown
